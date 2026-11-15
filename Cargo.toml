@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/holt-abi",
     "crates/holt-vfs-core",
+    "crates/holt-hid",
 ]
 exclude = ["fuzz"]
 
