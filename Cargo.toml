@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/holt-abi",
+    "crates/holt-vfs-core",
 ]
 exclude = ["fuzz"]
 
@@ -14,4 +15,5 @@ license = "PolyForm-Noncommercial-1.0.0"
 unsafe_op_in_unsafe_fn = "deny"
 
 [workspace.dependencies]
-
+holt-abi = { path = "crates/holt-abi" }
+proptest = "1"

@@ -1,0 +1,25 @@
+#![no_std]
+#![deny(unsafe_op_in_unsafe_fn)]
+#![forbid(unsafe_code)]
+
+//! Platform-independent Windows NT virtual filesystem core.
+
+extern crate alloc;
+
+pub mod memfs;
+pub mod overlay;
+pub mod path;
+pub mod query_dir;
+pub mod trie;
+pub mod upcase;
+
+pub use holt_abi::MountMode;
+pub use memfs::{FsEntry, ListedEntry, MemFs, VfsError};
+pub use overlay::OverlayVfs;
+pub use path::{CanonicalNtPath, PathError};
+pub use query_dir::{
+    DirEntry, DirEnumCursor, DirInfoClass, PackResult, QueryDirError, pack_dir_buffer,
+    parse_dir_buffer,
+};
+pub use trie::{MountResolution, RadixTrie, RadixTrieBuilder};
+pub use upcase::{cmp_ignore_case, eq_ignore_case, fold_str, fold_utf16, nt_upcase_unit};
