@@ -1,0 +1,13 @@
+[package]
+name = "holt-drv"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+holt-abi.workspace = true
+holt-hid.workspace = true
+holt-vfs-core.workspace = true
