@@ -1,0 +1,14 @@
+[package]
+name = "holt-policy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+holt-abi.workspace = true
+holt-vfs-core.workspace = true
+serde.workspace = true
+toml.workspace = true

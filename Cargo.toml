@@ -4,6 +4,7 @@ members = [
     "crates/holt-abi",
     "crates/holt-vfs-core",
     "crates/holt-hid",
+    "crates/holt-policy",
 ]
 exclude = ["fuzz"]
 
@@ -17,4 +18,7 @@ unsafe_op_in_unsafe_fn = "deny"
 
 [workspace.dependencies]
 holt-abi = { path = "crates/holt-abi" }
+holt-vfs-core = { path = "crates/holt-vfs-core" }
 proptest = "1"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
