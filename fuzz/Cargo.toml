@@ -1,0 +1,42 @@
+[package]
+name = "holt-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+holt-abi = { path = "../crates/holt-abi" }
+holt-hid = { path = "../crates/holt-hid" }
+holt-vfs-core = { path = "../crates/holt-vfs-core" }
+
+[[bin]]
+name = "fuzz_nt_path"
+path = "fuzz_targets/fuzz_nt_path.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_query_dir"
+path = "fuzz_targets/fuzz_query_dir.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_hid_descriptor"
+path = "fuzz_targets/fuzz_hid_descriptor.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_abi_decode"
+path = "fuzz_targets/fuzz_abi_decode.rs"
+test = false
+doc = false
+bench = false
