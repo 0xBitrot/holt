@@ -64,7 +64,10 @@ impl OverlayVfs {
         }
         for depth in 3..key.len() {
             let ancestor = &key[..depth];
-            if self.tombstones.contains(ancestor) || self.opaque_dirs.contains(ancestor) {
+            if self.tombstones.contains(ancestor)
+                || self.opaque_dirs.contains(ancestor)
+                || matches!(self.delta.get(ancestor), Some(FsEntry::File { .. }))
+            {
                 return true;
             }
         }
@@ -513,6 +516,62 @@ mod tests {
                 .read_file(&p(r"\Device\HarddiskVolume3\App\Sub\old.txt"))
                 .unwrap(),
             b"host-secret"
+        );
+    }
+
+    #[test]
+    fn cow_file_shadowing_renamed_base_dir_hides_base_children() {
+        let mut base = MemFs::new();
+        base.create_dir_all(&p(r"\Device\HarddiskVolume3\App\dir1"))
+            .unwrap();
+        base.write_file(
+            &p(r"\Device\HarddiskVolume3\App\dir1\b.txt"),
+            &u16s("b.txt"),
+            b"base-child",
+            true,
+            true,
+        )
+        .unwrap();
+
+        let mut b = RadixTrieBuilder::new(MountMode::Deny);
+        b.insert(
+            &p(r"\Device\HarddiskVolume3\App"),
+            MountMode::OverlayCoW,
+            POLICY_NODE_FLAG_MOUNT_ROOT,
+        )
+        .unwrap();
+        let mut vfs = OverlayVfs::new(b.build().unwrap(), base);
+
+        vfs.rename(
+            &p(r"\Device\HarddiskVolume3\App\dir1"),
+            &p(r"\Device\HarddiskVolume3\App\dir2"),
+            &u16s("dir2"),
+            false,
+        )
+        .unwrap();
+        vfs.write_file(
+            &p(r"\Device\HarddiskVolume3\App\dir1"),
+            &u16s("dir1"),
+            b"now-a-file",
+            true,
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(
+            vfs.read_file(&p(r"\Device\HarddiskVolume3\App\dir1\b.txt"))
+                .unwrap_err(),
+            VfsError::NotFound
+        );
+        assert_eq!(
+            vfs.delete(&p(r"\Device\HarddiskVolume3\App\dir1\b.txt"))
+                .unwrap_err(),
+            VfsError::NotFound
+        );
+        assert_eq!(
+            vfs.read_file(&p(r"\Device\HarddiskVolume3\App\dir2\b.txt"))
+                .unwrap(),
+            b"base-child"
         );
     }
 
