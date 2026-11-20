@@ -8,6 +8,9 @@
 //! `holt-vfs-core`, and `holt-hid`. Windows kernel FFI and `FltMgr` callbacks
 //! compile only when targeting Windows.
 
+#[cfg(target_os = "windows")]
+extern crate alloc;
+
 pub use holt_abi as abi;
 pub use holt_hid as hid;
 pub use holt_vfs_core as vfs;
