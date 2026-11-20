@@ -11,6 +11,7 @@ pub const POOL_TAG: u32 = u32::from_le_bytes(*b"Holt");
 pub const POOL_FLAG_NON_PAGED: u64 = 0x0000_0000_0000_0040;
 
 pub const FLT_REGISTRATION_VERSION: u16 = 0x0203;
+pub const FLTFL_REGISTRATION_SUPPORT_NPFS_MSFS: u32 = 0x0000_0002;
 pub const OB_FLT_REGISTRATION_VERSION: u16 = 0x0100;
 
 pub const STATUS_SUCCESS: NtStatus = 0;

@@ -20,9 +20,10 @@ use core::ptr::{null, null_mut};
 use core::sync::atomic::{AtomicPtr, Ordering};
 
 use ffi::{
-    ExAllocatePool2, ExFreePoolWithTag, FLT_REGISTRATION_VERSION, FltOperationRegistration,
-    FltRegisterFilter, FltRegistration, FltStartFiltering, FltUnregisterFilter, IRP_MJ_CREATE,
-    IRP_MJ_OPERATION_END, NtStatus, POOL_FLAG_NON_PAGED, POOL_TAG, STATUS_INSUFFICIENT_RESOURCES,
+    ExAllocatePool2, ExFreePoolWithTag, FLT_REGISTRATION_VERSION,
+    FLTFL_REGISTRATION_SUPPORT_NPFS_MSFS, FltOperationRegistration, FltRegisterFilter,
+    FltRegistration, FltStartFiltering, FltUnregisterFilter, IRP_MJ_CREATE, IRP_MJ_OPERATION_END,
+    NtStatus, POOL_FLAG_NON_PAGED, POOL_TAG, STATUS_INSUFFICIENT_RESOURCES,
     STATUS_INVALID_PARAMETER, STATUS_SUCCESS,
 };
 use state::BOX_TABLE;
@@ -98,7 +99,7 @@ static FLT_OPERATIONS: [FltOperationRegistration; 2] = [
 static FLT_REGISTRATION: FltRegistration = FltRegistration {
     size: size_of::<FltRegistration>() as u16,
     version: FLT_REGISTRATION_VERSION,
-    flags: 0,
+    flags: FLTFL_REGISTRATION_SUPPORT_NPFS_MSFS,
     context_registration: null(),
     operation_registration: FLT_OPERATIONS.as_ptr(),
     filter_unload_callback: Some(filter_unload),
