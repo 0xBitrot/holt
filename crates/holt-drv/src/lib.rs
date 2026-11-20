@@ -12,6 +12,8 @@ pub use holt_abi as abi;
 pub use holt_hid as hid;
 pub use holt_vfs_core as vfs;
 
+pub mod policy_net;
+
 #[cfg(target_os = "windows")]
 pub mod windows;
 
