@@ -13,8 +13,11 @@ serde_json.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 holt-abi.workspace = true
+holt-hid.workspace = true
 holt-policy.workspace = true
 windows-sys = { version = "0.59", features = [
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Devices_HumanInterfaceDevice",
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",

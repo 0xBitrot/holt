@@ -7,6 +7,8 @@ pub mod rpc;
 #[cfg(windows)]
 pub mod driver;
 #[cfg(windows)]
+pub mod hid;
+#[cfg(windows)]
 pub mod launcher;
 #[cfg(windows)]
 pub mod service;

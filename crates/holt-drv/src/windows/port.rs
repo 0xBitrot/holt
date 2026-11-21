@@ -337,7 +337,12 @@ unsafe extern "system" fn on_message(
                 for &pair in raw_le.as_chunks::<2>().0 {
                     units.push(u16::from_le_bytes(pair));
                 }
-                entries.push(units);
+                if let Ok(parsed) = holt_vfs_core::CanonicalNtPath::parse_utf16(&units) {
+                    let norm = super::flt::canonical_device_path_utf16(&parsed);
+                    if !norm.is_empty() {
+                        entries.push(norm);
+                    }
+                }
             }
             let st = BOX_TABLE.update_hid_allowlist(payload.header.box_id, entries);
             write_status_reply(

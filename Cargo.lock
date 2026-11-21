@@ -186,6 +186,7 @@ name = "holt-svc"
 version = "0.1.0"
 dependencies = [
  "holt-abi",
+ "holt-hid",
  "holt-policy",
  "serde",
  "serde_json",

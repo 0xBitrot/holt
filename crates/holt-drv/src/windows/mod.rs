@@ -22,9 +22,9 @@ use core::sync::atomic::{AtomicPtr, Ordering};
 use ffi::{
     ExAllocatePool2, ExFreePoolWithTag, FLT_REGISTRATION_VERSION,
     FLTFL_REGISTRATION_SUPPORT_NPFS_MSFS, FltOperationRegistration, FltRegisterFilter,
-    FltRegistration, FltStartFiltering, FltUnregisterFilter, IRP_MJ_CREATE, IRP_MJ_OPERATION_END,
-    NtStatus, POOL_FLAG_NON_PAGED, POOL_TAG, STATUS_INSUFFICIENT_RESOURCES,
-    STATUS_INVALID_PARAMETER, STATUS_SUCCESS,
+    FltRegistration, FltStartFiltering, FltUnregisterFilter, IRP_MJ_CREATE,
+    IRP_MJ_CREATE_NAMED_PIPE, IRP_MJ_OPERATION_END, NtStatus, POOL_FLAG_NON_PAGED, POOL_TAG,
+    STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER, STATUS_SUCCESS,
 };
 use state::BOX_TABLE;
 use wfp::WfpHandles;
@@ -79,9 +79,16 @@ struct DriverState {
 
 static DRIVER_STATE: AtomicPtr<DriverState> = AtomicPtr::new(null_mut());
 
-static FLT_OPERATIONS: [FltOperationRegistration; 2] = [
+static FLT_OPERATIONS: [FltOperationRegistration; 3] = [
     FltOperationRegistration {
         major_function: IRP_MJ_CREATE,
+        flags: 0,
+        pre_operation: Some(flt::on_pre_create),
+        post_operation: null(),
+        reserved1: null(),
+    },
+    FltOperationRegistration {
+        major_function: IRP_MJ_CREATE_NAMED_PIPE,
         flags: 0,
         pre_operation: Some(flt::on_pre_create),
         post_operation: null(),

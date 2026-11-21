@@ -18,7 +18,7 @@ pub use holt_abi::MountMode;
 pub use memfs::{FsEntry, ListedEntry, MemFs, VfsError};
 pub use overlay::OverlayVfs;
 pub use path::{CanonicalNtPath, PathError};
-pub use pipe::{PipeDecision, classify_named_pipe};
+pub use pipe::{PipeAction, PipeDecision, classify_named_pipe, classify_named_pipe_for_box};
 pub use query_dir::{
     DirEntry, DirEnumCursor, DirInfoClass, PackResult, QueryDirError, pack_dir_buffer,
     parse_dir_buffer,

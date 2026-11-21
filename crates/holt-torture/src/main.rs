@@ -180,6 +180,97 @@ fn check_zero_injected_dlls() -> Result<(), String> {
     }
 }
 
+fn check_intra_box_pipe() -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::ptr::{null, null_mut};
+        use std::thread;
+        use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
+        };
+        use windows_sys::Win32::System::Pipes::{
+            ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_WAIT,
+        };
+
+        let pipe_name = r"\\.\pipe\holt-self-ipc";
+        let mut wide: Vec<u16> = pipe_name.encode_utf16().collect();
+        wide.push(0);
+
+        // SAFETY: Standard Win32 `CreateNamedPipeW` with valid NUL-terminated name.
+        let server = unsafe {
+            CreateNamedPipeW(
+                wide.as_ptr(),
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                1,
+                256,
+                256,
+                1000,
+                null(),
+            )
+        };
+        if server == INVALID_HANDLE_VALUE || server.is_null() {
+            return Err(format!("CreateNamedPipeW failed: Win32 error {}", unsafe {
+                GetLastError()
+            }));
+        }
+
+        let client_thread = thread::spawn(move || {
+            let mut f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(pipe_name)
+                .map_err(|e| format!("client open failed: {e}"))?;
+            f.write_all(b"holt-ipc")
+                .map_err(|e| format!("client write failed: {e}"))?;
+            Ok::<(), String>(())
+        });
+
+        // SAFETY: `server` is a valid named pipe server handle.
+        let connected = unsafe { ConnectNamedPipe(server, null_mut()) };
+        let conn_err = unsafe { GetLastError() };
+        if connected == 0 && conn_err != 535 {
+            // 535 == ERROR_PIPE_CONNECTED
+            unsafe { CloseHandle(server) };
+            let _ = client_thread.join();
+            return Err(format!("ConnectNamedPipe failed: Win32 error {conn_err}"));
+        }
+
+        let mut buf = [0u8; 16];
+        let mut got = 0u32;
+        // SAFETY: `server` is connected and `buf` is valid for 16 bytes.
+        let ok = unsafe {
+            ReadFile(
+                server,
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                &mut got,
+                null_mut(),
+            )
+        };
+        let mut written = 0u32;
+        // SAFETY: Best-effort reply before close.
+        let _ = unsafe { WriteFile(server, b"ok".as_ptr(), 2, &mut written, null_mut()) };
+        // SAFETY: Closes owned server pipe handle.
+        unsafe { CloseHandle(server) };
+
+        let client_res = client_thread
+            .join()
+            .map_err(|_| "client thread panicked".to_string())?;
+        client_res?;
+
+        if ok == 0 || &buf[..got as usize] != b"holt-ipc" {
+            return Err(format!("unexpected pipe payload ({got} bytes)"));
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(())
+    }
+}
+
 fn check_tcp_blocked(addr: &str) -> Result<(), String> {
     let sock: SocketAddr = addr.parse().map_err(|e| format!("bad addr {addr}: {e}"))?;
     match TcpStream::connect_timeout(&sock, Duration::from_secs(2)) {
@@ -267,6 +358,7 @@ fn main() {
             r"\\.\pipe\openssh-ssh-agent",
             r"\\.\pipe\discord-ipc-0",
             r"\\.\pipe\holt-broker",
+            r"\\.\pipe\holt.ffffffffffffffffffffffffffffffff.spoof",
         ];
         let mut err = None;
         for p in pipes {
@@ -280,6 +372,7 @@ fn main() {
             None => Ok(()),
         }
     });
+    record("pipe_intra_box_namespaced", check_intra_box_pipe());
 
     if let Some(port) = cfg.loopback_port {
         record(

@@ -174,6 +174,11 @@ pub fn launch_sandboxed(
         return Err(e);
     }
 
+    // Push the verified gamepad HID allowlist (never keyboards, mice, or FIDO2)
+    // before resuming the sandboxed process.
+    let allowed_hid = crate::hid::enumerate_allowed_gamepads();
+    let _ = driver.update_hid_allowlist(box_id, &allowed_hid);
+
     // Resume suspended root process now that Ring 0 policy is active.
     // SAFETY: `pi.hThread` is the primary thread of the newly confined process.
     let resume_res = unsafe { ResumeThread(pi.hThread) };

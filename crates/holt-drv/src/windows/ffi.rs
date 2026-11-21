@@ -15,6 +15,8 @@ pub const FLTFL_REGISTRATION_SUPPORT_NPFS_MSFS: u32 = 0x0000_0002;
 pub const OB_FLT_REGISTRATION_VERSION: u16 = 0x0100;
 
 pub const STATUS_SUCCESS: NtStatus = 0;
+pub const STATUS_REPARSE: NtStatus = 0x0000_0104;
+pub const IO_REPARSE: usize = 0;
 pub const STATUS_INVALID_PARAMETER: NtStatus = 0xC000_000Du32 as i32;
 pub const STATUS_ACCESS_DENIED: NtStatus = 0xC000_0022u32 as i32;
 pub const STATUS_BUFFER_TOO_SMALL: NtStatus = 0xC000_0023u32 as i32;
@@ -23,6 +25,7 @@ pub const STATUS_OBJECT_NAME_COLLISION: NtStatus = 0xC000_0035u32 as i32;
 pub const STATUS_INSUFFICIENT_RESOURCES: NtStatus = 0xC000_009Au32 as i32;
 
 pub const IRP_MJ_CREATE: u8 = 0x00;
+pub const IRP_MJ_CREATE_NAMED_PIPE: u8 = 0x01;
 pub const IRP_MJ_OPERATION_END: u8 = 0x80;
 
 pub const FLT_PREOP_SUCCESS_NO_CALLBACK: i32 = 1;
@@ -366,6 +369,11 @@ unsafe extern "system" {
         device_object: *mut *mut c_void,
     ) -> NtStatus;
     pub fn IoDeleteDevice(device_object: *mut c_void);
+    pub fn IoReplaceFileObjectName(
+        file_object: *mut c_void,
+        new_file_name: *const u16,
+        file_name_length: u16,
+    ) -> NtStatus;
 
     pub fn FltRegisterFilter(
         driver: *mut c_void,

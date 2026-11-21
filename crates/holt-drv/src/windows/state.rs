@@ -81,11 +81,6 @@ impl BoxTable {
         res
     }
 
-    /// Fast-path check for non-sandboxed host processes.
-    pub fn is_pid_sandboxed(&self, pid: u32) -> bool {
-        self.with_shared(|t| t.pids.iter().any(|p| p.pid == pid))
-    }
-
     /// Returns the sandbox UUID owning `pid`, if confined.
     pub fn box_id_for_pid(&self, pid: u32) -> Option<[u8; 16]> {
         self.with_shared(|t| t.pids.iter().find(|p| p.pid == pid).map(|p| p.box_id))
@@ -128,6 +123,32 @@ impl BoxTable {
                 && let Some(bx) = t.boxes.iter().find(|b| b.box_id == pe.box_id)
             {
                 bx.blocked_net_flows.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+    }
+
+    /// Checks whether a canonicalized `\Device\Hid*` path is present in `pid`'s HID allowlist.
+    pub fn is_hid_path_allowed(&self, pid: u32, canonical_upper: &[u16]) -> bool {
+        self.with_shared(|t| {
+            let Some(pe) = t.pids.iter().find(|p| p.pid == pid) else {
+                return true;
+            };
+            let Some(bx) = t.boxes.iter().find(|b| b.box_id == pe.box_id) else {
+                return true;
+            };
+            bx.hid_allowlist
+                .iter()
+                .any(|allowed| allowed.as_slice() == canonical_upper)
+        })
+    }
+
+    /// Increments `blocked_hid_opens` for the box owning `pid`.
+    pub fn record_blocked_hid(&self, pid: u32) {
+        self.with_shared(|t| {
+            if let Some(pe) = t.pids.iter().find(|p| p.pid == pid)
+                && let Some(bx) = t.boxes.iter().find(|b| b.box_id == pe.box_id)
+            {
+                bx.blocked_hid_opens.fetch_add(1, Ordering::Relaxed);
             }
         });
     }

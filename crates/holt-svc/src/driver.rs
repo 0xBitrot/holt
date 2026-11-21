@@ -5,8 +5,8 @@ use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use holt_abi::{
-    DecodedMessage, MessageHeader, MessageKind, NetworkMode, QueryStatsPayload, RegisterBoxHeader,
-    ReplyStatsPayload, TierMode, UnregisterBoxPayload, align4, decode_message,
+    DecodedMessage, HidAllowlistHeader, MessageHeader, MessageKind, NetworkMode, QueryStatsPayload,
+    RegisterBoxHeader, ReplyStatsPayload, TierMode, UnregisterBoxPayload, align4, decode_message,
 };
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::Storage::InstallableFileSystems::{
@@ -191,6 +191,66 @@ impl DriverPort {
                 Ok(())
             }
             other => Err(format!("unexpected unregister reply: {other:?}")),
+        }
+    }
+
+    pub fn update_hid_allowlist(
+        &self,
+        box_id: [u8; 16],
+        nt_paths: &[String],
+    ) -> Result<(), String> {
+        let mut encoded_entries: Vec<Vec<u8>> = Vec::with_capacity(nt_paths.len());
+        let mut entries_bytes = 0usize;
+        for path in nt_paths {
+            let units: Vec<u16> = path.encode_utf16().collect();
+            let raw_bytes = units.len() * 2;
+            let padded = align4(raw_bytes).ok_or("HID entry length overflow")?;
+            let mut entry = vec![0u8; 4 + padded];
+            entry[0..4].copy_from_slice(&(units.len() as u32).to_le_bytes());
+            for (i, &cu) in units.iter().enumerate() {
+                entry[4 + i * 2..6 + i * 2].copy_from_slice(&cu.to_le_bytes());
+            }
+            entries_bytes += entry.len();
+            encoded_entries.push(entry);
+        }
+
+        let payload_len = HidAllowlistHeader::SIZE + entries_bytes;
+        let mut buf = vec![0u8; MessageHeader::SIZE + payload_len];
+        MessageHeader::new(
+            MessageKind::UpdateHidAllowlist,
+            self.next_seq(),
+            payload_len as u32,
+        )
+        .encode(&mut buf[..MessageHeader::SIZE])
+        .map_err(|e| format!("encode HID header failed: {e:?}"))?;
+
+        let mut off = MessageHeader::SIZE;
+        off += HidAllowlistHeader {
+            box_id,
+            entry_count: encoded_entries.len() as u32,
+            reserved: 0,
+        }
+        .encode(&mut buf[off..])
+        .map_err(|e| format!("encode HidAllowlistHeader failed: {e:?}"))?;
+        for entry in encoded_entries {
+            buf[off..off + entry.len()].copy_from_slice(&entry);
+            off += entry.len();
+        }
+
+        let reply = self.send_raw(&buf, 128)?;
+        match decode_message(&reply)
+            .map_err(|e| format!("decode HID allowlist reply failed: {e:?}"))?
+        {
+            DecodedMessage::ReplyStatus { payload, .. } => {
+                if payload.nt_status < 0 {
+                    return Err(format!(
+                        "UpdateHidAllowlist returned NTSTATUS 0x{:08X}",
+                        payload.nt_status as u32
+                    ));
+                }
+                Ok(())
+            }
+            other => Err(format!("unexpected HID allowlist reply: {other:?}")),
         }
     }
 
