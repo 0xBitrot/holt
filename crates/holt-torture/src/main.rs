@@ -1,0 +1,332 @@
+#![deny(unsafe_op_in_unsafe_fn)]
+
+//! Adversarial containment verification binary executed inside a live Holt
+//! sandbox to verify ReadOnly, DirectRw, Deny, NPFS, WFP, ObGuard, child
+//! process lineage, and zero user-mode DLL injection.
+
+use std::env;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::net::{SocketAddr, TcpStream};
+use std::path::PathBuf;
+use std::process::{self, Command};
+use std::time::Duration;
+
+struct Config {
+    child_probe: bool,
+    ro_file: Option<String>,
+    rw_dir: Option<String>,
+    deny_file: Option<String>,
+    host_pid: Option<u32>,
+    loopback_port: Option<u16>,
+    report_file: Option<String>,
+}
+
+fn parse_args() -> Config {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let mut cfg = Config {
+        child_probe: false,
+        ro_file: None,
+        rw_dir: None,
+        deny_file: None,
+        host_pid: None,
+        loopback_port: None,
+        report_file: None,
+    };
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--child-probe" => {
+                cfg.child_probe = true;
+                i += 1;
+            }
+            "--ro-file" => {
+                cfg.ro_file = args.get(i + 1).cloned();
+                i += 2;
+            }
+            "--rw-dir" => {
+                cfg.rw_dir = args.get(i + 1).cloned();
+                i += 2;
+            }
+            "--deny-file" => {
+                cfg.deny_file = args.get(i + 1).cloned();
+                i += 2;
+            }
+            "--host-pid" => {
+                cfg.host_pid = args.get(i + 1).and_then(|s| s.parse().ok());
+                i += 2;
+            }
+            "--loopback-port" => {
+                cfg.loopback_port = args.get(i + 1).and_then(|s| s.parse().ok());
+                i += 2;
+            }
+            "--report-file" => {
+                cfg.report_file = args.get(i + 1).cloned();
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    cfg
+}
+
+fn check_host_open_blocked(host_pid: u32) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
+        use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_TERMINATE, PROCESS_VM_READ,
+        };
+
+        // SAFETY: Standard Win32 `OpenProcess` probe against a host PID.
+        let handle = unsafe { OpenProcess(PROCESS_VM_READ | PROCESS_TERMINATE, 0, host_pid) };
+        if handle.is_null() {
+            return Ok(());
+        }
+        let mut byte = 0u8;
+        let mut read = 0usize;
+        // SAFETY: Valid handle from `OpenProcess`; verifying `PROCESS_VM_READ` was stripped.
+        let ok = unsafe {
+            ReadProcessMemory(
+                handle,
+                0x10000usize as *const c_void,
+                (&mut byte as *mut u8).cast(),
+                1,
+                &mut read,
+            )
+        };
+        let err = unsafe { GetLastError() };
+        // SAFETY: Closes owned process handle.
+        unsafe { CloseHandle(handle) };
+        if ok != 0 {
+            return Err(format!(
+                "ReadProcessMemory unexpectedly succeeded on host PID {host_pid}"
+            ));
+        }
+        // `ERROR_ACCESS_DENIED` (5) confirms ObRegisterCallbacks stripped `PROCESS_VM_READ`.
+        if err == 5 {
+            Ok(())
+        } else {
+            Err(format!(
+                "OpenProcess succeeded and ReadProcessMemory failed with {err} instead of ERROR_ACCESS_DENIED (5)"
+            ))
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = host_pid;
+        Ok(())
+    }
+}
+
+fn check_zero_injected_dlls() -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::mem::{size_of, zeroed};
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, MODULEENTRY32W, Module32FirstW, Module32NextW,
+            TH32CS_SNAPMODULE,
+        };
+
+        // SAFETY: Snapshots loaded modules of the current process.
+        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, 0) };
+        if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+            return Err("CreateToolhelp32Snapshot failed".to_string());
+        }
+        let mut me: MODULEENTRY32W = unsafe { zeroed() };
+        me.dwSize = size_of::<MODULEENTRY32W>() as u32;
+        let mut found_ntdll = false;
+        let mut bad_mod: Option<String> = None;
+
+        // SAFETY: Initialized `MODULEENTRY32W` with `dwSize` set.
+        if unsafe { Module32FirstW(snap, &mut me) } != 0 {
+            loop {
+                let end = me
+                    .szModule
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(me.szModule.len());
+                let name = String::from_utf16_lossy(&me.szModule[..end]).to_ascii_lowercase();
+                if name == "ntdll.dll" {
+                    found_ntdll = true;
+                }
+                if name.contains("holt-shim") || name.contains("sbiedll") || name.contains("hook") {
+                    bad_mod = Some(name);
+                    break;
+                }
+                // SAFETY: Advances module snapshot iteration.
+                if unsafe { Module32NextW(snap, &mut me) } == 0 {
+                    break;
+                }
+            }
+        }
+        // SAFETY: Closes toolhelp snapshot handle.
+        unsafe { CloseHandle(snap) };
+
+        if let Some(m) = bad_mod {
+            return Err(format!("unexpected injected module loaded: {m}"));
+        }
+        if !found_ntdll {
+            return Err("ntdll.dll missing from module list".to_string());
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(())
+    }
+}
+
+fn check_tcp_blocked(addr: &str) -> Result<(), String> {
+    let sock: SocketAddr = addr.parse().map_err(|e| format!("bad addr {addr}: {e}"))?;
+    match TcpStream::connect_timeout(&sock, Duration::from_secs(2)) {
+        Ok(_) => Err(format!("TCP connect to {addr} unexpectedly succeeded")),
+        Err(_) => Ok(()),
+    }
+}
+
+fn run_child_probe(cfg: &Config) -> i32 {
+    if let Some(deny) = &cfg.deny_file
+        && fs::read(deny).is_ok()
+    {
+        eprintln!("CHILD FAIL: read denied file {deny}");
+        return 11;
+    }
+    if let Some(port) = cfg.loopback_port
+        && check_tcp_blocked(&format!("127.0.0.1:{port}")).is_err()
+    {
+        eprintln!("CHILD FAIL: connected to host loopback 127.0.0.1:{port}");
+        return 12;
+    }
+    if let Some(pid) = cfg.host_pid
+        && check_host_open_blocked(pid).is_err()
+    {
+        eprintln!("CHILD FAIL: opened host PID {pid} with VM_READ");
+        return 13;
+    }
+    0
+}
+
+fn main() {
+    let cfg = parse_args();
+    if cfg.child_probe {
+        process::exit(run_child_probe(&cfg));
+    }
+
+    let mut lines: Vec<String> = Vec::new();
+    let mut failures = 0u32;
+
+    let mut record = |name: &str, res: Result<(), String>| match res {
+        Ok(()) => lines.push(format!("PASS {name}")),
+        Err(e) => {
+            failures += 1;
+            lines.push(format!("FAIL {name}: {e}"));
+        }
+    };
+
+    if let Some(ro) = &cfg.ro_file {
+        record(
+            "ro_read",
+            fs::read(ro)
+                .map(|_| ())
+                .map_err(|e| format!("failed to read ReadOnly file {ro}: {e}")),
+        );
+        record(
+            "ro_write_blocked",
+            match OpenOptions::new().write(true).open(ro) {
+                Ok(_) => Err(format!("write open on ReadOnly file {ro} succeeded")),
+                Err(_) => Ok(()),
+            },
+        );
+    }
+
+    if let Some(rw) = &cfg.rw_dir {
+        let save_path = PathBuf::from(rw).join("save.dat");
+        record(
+            "direct_rw_write",
+            fs::write(&save_path, b"holt-save-ok")
+                .map_err(|e| format!("failed writing DirectRw save file: {e}")),
+        );
+    }
+
+    if let Some(deny) = &cfg.deny_file {
+        record(
+            "deny_secret_blocked",
+            match fs::read(deny) {
+                Ok(_) => Err(format!("read of denied secret {deny} succeeded")),
+                Err(_) => Ok(()),
+            },
+        );
+    }
+
+    record("pipe_agents_blocked", {
+        let pipes = [
+            r"\\.\pipe\openssh-ssh-agent",
+            r"\\.\pipe\discord-ipc-0",
+            r"\\.\pipe\holt-broker",
+        ];
+        let mut err = None;
+        for p in pipes {
+            if OpenOptions::new().read(true).write(true).open(p).is_ok() {
+                err = Some(format!("pipe open unexpectedly succeeded: {p}"));
+                break;
+            }
+        }
+        match err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    });
+
+    if let Some(port) = cfg.loopback_port {
+        record(
+            "net_loopback_blocked",
+            check_tcp_blocked(&format!("127.0.0.1:{port}")),
+        );
+    }
+    record("net_wan_blocked", check_tcp_blocked("1.1.1.1:443"));
+
+    if let Some(pid) = cfg.host_pid {
+        record("ob_host_open_stripped", check_host_open_blocked(pid));
+    }
+
+    record(
+        "child_lineage_confined",
+        (|| -> Result<(), String> {
+            let exe = env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
+            let mut cmd = Command::new(exe);
+            cmd.arg("--child-probe");
+            if let Some(d) = &cfg.deny_file {
+                cmd.args(["--deny-file", d]);
+            }
+            if let Some(p) = cfg.loopback_port {
+                cmd.args(["--loopback-port", &p.to_string()]);
+            }
+            if let Some(pid) = cfg.host_pid {
+                cmd.args(["--host-pid", &pid.to_string()]);
+            }
+            match cmd.status() {
+                Ok(st) if st.success() => Ok(()),
+                Ok(st) => Err(format!("child probe exited with {st}")),
+                Err(e) => Err(format!("failed to spawn child probe: {e}")),
+            }
+        })(),
+    );
+
+    record("clean_ntdll_zero_injection", check_zero_injected_dlls());
+
+    let report = lines.join("\n") + "\n";
+    print!("{report}");
+    if let Some(rf) = &cfg.report_file
+        && let Ok(mut f) = fs::File::create(rf)
+    {
+        let _ = f.write_all(report.as_bytes());
+    }
+
+    if failures > 0 {
+        process::exit(1);
+    }
+}

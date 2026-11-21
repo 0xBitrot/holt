@@ -6,6 +6,9 @@ members = [
     "crates/holt-hid",
     "crates/holt-policy",
     "crates/holt-drv",
+    "crates/holt-svc",
+    "crates/holt-cli",
+    "crates/holt-torture",
 ]
 exclude = ["fuzz"]
 
@@ -21,6 +24,8 @@ unsafe_op_in_unsafe_fn = "deny"
 holt-abi = { path = "crates/holt-abi" }
 holt-vfs-core = { path = "crates/holt-vfs-core" }
 holt-hid = { path = "crates/holt-hid" }
+holt-policy = { path = "crates/holt-policy" }
 proptest = "1"
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 toml = "0.8"

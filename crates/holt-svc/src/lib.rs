@@ -1,0 +1,12 @@
+#![deny(unsafe_op_in_unsafe_fn)]
+
+//! `holt-svc` LocalSystem broker service library.
+
+pub mod rpc;
+
+#[cfg(windows)]
+pub mod driver;
+#[cfg(windows)]
+pub mod launcher;
+#[cfg(windows)]
+pub mod service;

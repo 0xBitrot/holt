@@ -1,0 +1,15 @@
+[package]
+name = "holt-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "holt"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+holt-svc = { path = "../holt-svc" }
