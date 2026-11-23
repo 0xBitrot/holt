@@ -18,16 +18,32 @@ use crate::upcase::{fold_utf16, nt_upcase_unit};
 /// Supported `FILE_INFORMATION_CLASS` directory enumeration layouts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DirInfoClass {
+    FileFullDirectoryInformation,
     FileBothDirectoryInformation,
+    FileIdBothDirectoryInformation,
     FileIdFullDirectoryInformation,
     FileNamesInformation,
 }
 
 impl DirInfoClass {
+    /// Maps a Windows `FILE_INFORMATION_CLASS` integer to a supported [`DirInfoClass`].
+    pub const fn from_nt_class(nt_class: u32) -> Option<Self> {
+        match nt_class {
+            2 => Some(Self::FileFullDirectoryInformation),
+            3 => Some(Self::FileBothDirectoryInformation),
+            12 => Some(Self::FileNamesInformation),
+            37 => Some(Self::FileIdBothDirectoryInformation),
+            38 => Some(Self::FileIdFullDirectoryInformation),
+            _ => None,
+        }
+    }
+
     /// Fixed byte size before the trailing UTF-16LE `FileName` array.
     pub const fn header_size(self) -> usize {
         match self {
+            Self::FileFullDirectoryInformation => 68,
             Self::FileBothDirectoryInformation => 94,
+            Self::FileIdBothDirectoryInformation => 104,
             Self::FileIdFullDirectoryInformation => 80,
             Self::FileNamesInformation => 12,
         }
@@ -37,7 +53,10 @@ impl DirInfoClass {
     /// `FileNamesInformation`, `ULONGLONG` = 8 for structs containing `LARGE_INTEGER`).
     pub const fn entry_align(self) -> usize {
         match self {
-            Self::FileBothDirectoryInformation | Self::FileIdFullDirectoryInformation => 8,
+            Self::FileFullDirectoryInformation
+            | Self::FileBothDirectoryInformation
+            | Self::FileIdBothDirectoryInformation
+            | Self::FileIdFullDirectoryInformation => 8,
             Self::FileNamesInformation => 4,
         }
     }
@@ -139,6 +158,72 @@ pub fn parse_dir_buffer(class: DirInfoClass, buf: &[u8]) -> Result<Vec<DirEntry>
         let file_index = read_u32(rem, 4)?;
 
         let entry = match class {
+            DirInfoClass::FileFullDirectoryInformation => {
+                let creation_time = read_i64(rem, 8)?;
+                let last_access_time = read_i64(rem, 16)?;
+                let last_write_time = read_i64(rem, 24)?;
+                let change_time = read_i64(rem, 32)?;
+                let end_of_file = read_i64(rem, 40)?;
+                let allocation_size = read_i64(rem, 48)?;
+                let file_attributes = read_u32(rem, 56)?;
+                let name_len = read_u32(rem, 60)? as usize;
+                let ea_size = read_u32(rem, 64)?;
+                let file_name = decode_name(rem, 68, name_len)?;
+                let entry_end = 68usize
+                    .checked_add(name_len)
+                    .ok_or(QueryDirError::ArithmeticOverflow)?;
+                validate_next_offset(next_offset, entry_end, rem.len(), 4)?;
+                DirEntry {
+                    file_index,
+                    creation_time,
+                    last_access_time,
+                    last_write_time,
+                    change_time,
+                    end_of_file,
+                    allocation_size,
+                    file_attributes,
+                    ea_size,
+                    file_id: 0,
+                    short_name: Vec::new(),
+                    file_name,
+                }
+            }
+            DirInfoClass::FileIdBothDirectoryInformation => {
+                let creation_time = read_i64(rem, 8)?;
+                let last_access_time = read_i64(rem, 16)?;
+                let last_write_time = read_i64(rem, 24)?;
+                let change_time = read_i64(rem, 32)?;
+                let end_of_file = read_i64(rem, 40)?;
+                let allocation_size = read_i64(rem, 48)?;
+                let file_attributes = read_u32(rem, 56)?;
+                let name_len = read_u32(rem, 60)? as usize;
+                let ea_size = read_u32(rem, 64)?;
+                let short_len = rem[68] as usize;
+                if short_len > 24 || (short_len & 1) != 0 {
+                    return Err(QueryDirError::InvalidShortNameLength);
+                }
+                let short_name = decode_name(rem, 70, short_len)?;
+                let file_id = read_i64(rem, 96)?;
+                let file_name = decode_name(rem, 104, name_len)?;
+                let entry_end = 104usize
+                    .checked_add(name_len)
+                    .ok_or(QueryDirError::ArithmeticOverflow)?;
+                validate_next_offset(next_offset, entry_end, rem.len(), 4)?;
+                DirEntry {
+                    file_index,
+                    creation_time,
+                    last_access_time,
+                    last_write_time,
+                    change_time,
+                    end_of_file,
+                    allocation_size,
+                    file_attributes,
+                    ea_size,
+                    file_id,
+                    short_name,
+                    file_name,
+                }
+            }
             DirInfoClass::FileNamesInformation => {
                 let name_len = read_u32(rem, 8)? as usize;
                 let file_name = decode_name(rem, 12, name_len)?;
@@ -364,6 +449,52 @@ impl DirEnumCursor {
         Self { merged, index: 0 }
     }
 
+    /// Builds a deduplicated, sorted directory view using caller-supplied
+    /// `is_base_hidden` and `is_denied` predicates (allowing zero-allocation
+    /// Ring 0 filtering against a compiled `PolicyBlobView` + `BoxOverlayIndex`).
+    pub fn build_with_filter(
+        base_entries: &[DirEntry],
+        delta_entries: &[DirEntry],
+        wildcard_pattern: Option<&[u16]>,
+        mut is_base_hidden: impl FnMut(&[u16]) -> bool,
+        mut is_denied: impl FnMut(&[u16]) -> bool,
+    ) -> Self {
+        let mut by_key: BTreeMap<Vec<u16>, DirEntry> = BTreeMap::new();
+
+        for e in base_entries {
+            let key = fold_utf16(&e.file_name);
+            let is_dot = key == [b'.' as u16] || key == [b'.' as u16, b'.' as u16];
+            if !is_dot && is_base_hidden(&key) {
+                continue;
+            }
+            by_key.insert(key, e.clone());
+        }
+
+        // Delta entries always override Base entries with the same `$UpCase` key.
+        for e in delta_entries {
+            let key = fold_utf16(&e.file_name);
+            by_key.insert(key, e.clone());
+        }
+
+        let folded_pattern = wildcard_pattern.map(fold_utf16);
+        let mut merged = Vec::with_capacity(by_key.len());
+
+        for (key, entry) in by_key {
+            let is_dot = key == [b'.' as u16] || key == [b'.' as u16, b'.' as u16];
+            if !is_dot && is_denied(&entry.file_name) {
+                continue;
+            }
+            if let Some(pat) = &folded_pattern
+                && !wildcard_match_folded(pat, &key)
+            {
+                continue;
+            }
+            merged.push(entry);
+        }
+
+        Self { merged, index: 0 }
+    }
+
     pub fn remaining(&self) -> usize {
         self.merged.len().saturating_sub(self.index)
     }
@@ -390,18 +521,37 @@ impl DirEnumCursor {
     }
 }
 
-/// Simple `*` and `?` case-insensitive matcher over `$UpCase`-folded slices.
+/// Case-insensitive NT wildcard matcher supporting `*`, `?`, and Win32 DOS
+/// wildcard characters (`DOS_STAR = '<'`, `DOS_QM = '>'`, `DOS_DOT = '"'`).
 fn wildcard_match_folded(pattern: &[u16], text: &[u16]) -> bool {
     const STAR: u16 = b'*' as u16;
     const QMARK: u16 = b'?' as u16;
+    const DOS_STAR: u16 = b'<' as u16;
+    const DOS_QM: u16 = b'>' as u16;
+    const DOS_DOT: u16 = b'"' as u16;
+    // Fast path for universal `*`, `*.*`, `<`, `<"<` patterns.
+    if pattern.is_empty()
+        || pattern == [STAR]
+        || pattern == [DOS_STAR]
+        || pattern == [STAR, b'.' as u16, STAR]
+        || pattern == [DOS_STAR, DOS_DOT, DOS_STAR]
+    {
+        return true;
+    }
+
     let (mut pi, mut ti) = (0usize, 0usize);
     let (mut star_p, mut star_t) = (None, 0usize);
 
     while ti < text.len() {
-        if pi < pattern.len() && (pattern[pi] == QMARK || nt_upcase_unit(pattern[pi]) == text[ti]) {
+        if pi < pattern.len()
+            && (pattern[pi] == QMARK
+                || pattern[pi] == DOS_QM
+                || (pattern[pi] == DOS_DOT && text[ti] == b'.' as u16)
+                || nt_upcase_unit(pattern[pi]) == text[ti])
+        {
             pi += 1;
             ti += 1;
-        } else if pi < pattern.len() && pattern[pi] == STAR {
+        } else if pi < pattern.len() && (pattern[pi] == STAR || pattern[pi] == DOS_STAR) {
             star_p = Some(pi);
             pi += 1;
             star_t = ti;
@@ -413,7 +563,7 @@ fn wildcard_match_folded(pattern: &[u16], text: &[u16]) -> bool {
             return false;
         }
     }
-    while pi < pattern.len() && pattern[pi] == STAR {
+    while pi < pattern.len() && matches!(pattern[pi], STAR | DOS_STAR | DOS_DOT | DOS_QM) {
         pi += 1;
     }
     pi == pattern.len()
@@ -437,6 +587,38 @@ fn encode_single_entry(
     write_u32(dst, 4, entry.file_index);
 
     match class {
+        DirInfoClass::FileFullDirectoryInformation => {
+            write_i64(dst, 8, entry.creation_time);
+            write_i64(dst, 16, entry.last_access_time);
+            write_i64(dst, 24, entry.last_write_time);
+            write_i64(dst, 32, entry.change_time);
+            write_i64(dst, 40, entry.end_of_file);
+            write_i64(dst, 48, entry.allocation_size);
+            write_u32(dst, 56, entry.file_attributes);
+            write_u32(dst, 60, name_len_u32);
+            write_u32(dst, 64, entry.ea_size);
+            write_utf16le(&mut dst[68..68 + name_bytes], &entry.file_name);
+        }
+        DirInfoClass::FileIdBothDirectoryInformation => {
+            write_i64(dst, 8, entry.creation_time);
+            write_i64(dst, 16, entry.last_access_time);
+            write_i64(dst, 24, entry.last_write_time);
+            write_i64(dst, 32, entry.change_time);
+            write_i64(dst, 40, entry.end_of_file);
+            write_i64(dst, 48, entry.allocation_size);
+            write_u32(dst, 56, entry.file_attributes);
+            write_u32(dst, 60, name_len_u32);
+            write_u32(dst, 64, entry.ea_size);
+            let short_units = entry.short_name.len().min(12);
+            dst[68] = (short_units * 2) as u8;
+            dst[69] = 0;
+            write_utf16le(
+                &mut dst[70..70 + short_units * 2],
+                &entry.short_name[..short_units],
+            );
+            write_i64(dst, 96, entry.file_id);
+            write_utf16le(&mut dst[104..104 + name_bytes], &entry.file_name);
+        }
         DirInfoClass::FileNamesInformation => {
             write_u32(dst, 8, name_len_u32);
             write_utf16le(&mut dst[12..12 + name_bytes], &entry.file_name);
@@ -564,9 +746,11 @@ mod tests {
         ];
 
         for class in [
-            DirInfoClass::FileNamesInformation,
-            DirInfoClass::FileIdFullDirectoryInformation,
+            DirInfoClass::FileFullDirectoryInformation,
             DirInfoClass::FileBothDirectoryInformation,
+            DirInfoClass::FileIdBothDirectoryInformation,
+            DirInfoClass::FileIdFullDirectoryInformation,
+            DirInfoClass::FileNamesInformation,
         ] {
             let mut buf = vec![0xAAu8; 1024];
             let pack = pack_dir_buffer(class, &entries, &mut buf, false).unwrap();

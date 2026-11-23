@@ -6,6 +6,7 @@
 //! deterministic reverse-order teardown on unload.
 
 mod cow;
+mod dir_enum;
 mod ffi;
 mod flt;
 mod ob_guard;
@@ -21,12 +22,12 @@ use core::ptr::{null, null_mut};
 use core::sync::atomic::{AtomicPtr, Ordering};
 
 use ffi::{
-    ExAllocatePool2, ExFreePoolWithTag, FLT_REGISTRATION_VERSION,
-    FLTFL_REGISTRATION_SUPPORT_NPFS_MSFS, FltOperationRegistration, FltRegisterFilter,
-    FltRegistration, FltStartFiltering, FltUnregisterFilter, IRP_MJ_CREATE,
-    IRP_MJ_CREATE_NAMED_PIPE, IRP_MJ_OPERATION_END, IRP_MJ_SET_INFORMATION, NtStatus,
-    POOL_FLAG_NON_PAGED, POOL_TAG, STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER,
-    STATUS_SUCCESS,
+    ExAllocatePool2, ExFreePoolWithTag, FLT_CONTEXT_END, FLT_REGISTRATION_VERSION,
+    FLT_STREAMHANDLE_CONTEXT, FLTFL_REGISTRATION_SUPPORT_NPFS_MSFS, FltContextRegistration,
+    FltOperationRegistration, FltRegisterFilter, FltRegistration, FltStartFiltering,
+    FltUnregisterFilter, IRP_MJ_CREATE, IRP_MJ_CREATE_NAMED_PIPE, IRP_MJ_DIRECTORY_CONTROL,
+    IRP_MJ_OPERATION_END, IRP_MJ_SET_INFORMATION, NtStatus, POOL_FLAG_NON_PAGED, POOL_TAG,
+    STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER, STATUS_SUCCESS,
 };
 use state::BOX_TABLE;
 use wfp::WfpHandles;
@@ -81,7 +82,34 @@ struct DriverState {
 
 static DRIVER_STATE: AtomicPtr<DriverState> = AtomicPtr::new(null_mut());
 
-static FLT_OPERATIONS: [FltOperationRegistration; 4] = [
+static FLT_CONTEXTS: [FltContextRegistration; 2] = [
+    FltContextRegistration {
+        context_type: FLT_STREAMHANDLE_CONTEXT,
+        flags: 0,
+        _pad0: 0,
+        context_cleanup_callback: Some(dir_enum::on_context_cleanup),
+        size: size_of::<dir_enum::DirStreamHandleContext>(),
+        pool_tag: POOL_TAG,
+        _pad1: 0,
+        context_allocate_callback: null(),
+        context_free_callback: null(),
+        reserved1: null(),
+    },
+    FltContextRegistration {
+        context_type: FLT_CONTEXT_END,
+        flags: 0,
+        _pad0: 0,
+        context_cleanup_callback: None,
+        size: 0,
+        pool_tag: 0,
+        _pad1: 0,
+        context_allocate_callback: null(),
+        context_free_callback: null(),
+        reserved1: null(),
+    },
+];
+
+static FLT_OPERATIONS: [FltOperationRegistration; 5] = [
     FltOperationRegistration {
         major_function: IRP_MJ_CREATE,
         flags: 0,
@@ -104,6 +132,13 @@ static FLT_OPERATIONS: [FltOperationRegistration; 4] = [
         reserved1: null(),
     },
     FltOperationRegistration {
+        major_function: IRP_MJ_DIRECTORY_CONTROL,
+        flags: 0,
+        pre_operation: Some(dir_enum::on_pre_directory_control),
+        post_operation: null(),
+        reserved1: null(),
+    },
+    FltOperationRegistration {
         major_function: IRP_MJ_OPERATION_END,
         flags: 0,
         pre_operation: None,
@@ -116,7 +151,7 @@ static FLT_REGISTRATION: FltRegistration = FltRegistration {
     size: size_of::<FltRegistration>() as u16,
     version: FLT_REGISTRATION_VERSION,
     flags: FLTFL_REGISTRATION_SUPPORT_NPFS_MSFS,
-    context_registration: null(),
+    context_registration: FLT_CONTEXTS.as_ptr().cast(),
     operation_registration: FLT_OPERATIONS.as_ptr(),
     filter_unload_callback: Some(filter_unload),
     instance_setup_callback: null(),

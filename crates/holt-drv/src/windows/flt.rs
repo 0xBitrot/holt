@@ -627,7 +627,7 @@ fn query_opened_canonical_path(data: *mut FltCallbackData) -> Option<CanonicalNt
     parsed
 }
 
-fn query_canonical_path(data: *mut FltCallbackData) -> Option<CanonicalNtPath> {
+pub(crate) fn query_canonical_path(data: *mut FltCallbackData) -> Option<CanonicalNtPath> {
     let mut name_info: *mut FltFileNameInformation = null_mut();
     // SAFETY: Running at PASSIVE_LEVEL with valid `PFLT_CALLBACK_DATA`.
     let mut st = unsafe {

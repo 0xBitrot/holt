@@ -16,8 +16,11 @@ pub const OB_FLT_REGISTRATION_VERSION: u16 = 0x0100;
 
 pub const STATUS_SUCCESS: NtStatus = 0;
 pub const STATUS_REPARSE: NtStatus = 0x0000_0104;
+pub const STATUS_BUFFER_OVERFLOW: NtStatus = 0x8000_0005u32 as i32;
+pub const STATUS_NO_MORE_FILES: NtStatus = 0x8000_0006u32 as i32;
 pub const IO_REPARSE: usize = 0;
 pub const STATUS_INVALID_PARAMETER: NtStatus = 0xC000_000Du32 as i32;
+pub const STATUS_NO_SUCH_FILE: NtStatus = 0xC000_000Fu32 as i32;
 pub const STATUS_END_OF_FILE: NtStatus = 0xC000_0011u32 as i32;
 pub const STATUS_ACCESS_DENIED: NtStatus = 0xC000_0022u32 as i32;
 pub const STATUS_BUFFER_TOO_SMALL: NtStatus = 0xC000_0023u32 as i32;
@@ -28,7 +31,22 @@ pub const STATUS_INSUFFICIENT_RESOURCES: NtStatus = 0xC000_009Au32 as i32;
 pub const IRP_MJ_CREATE: u8 = 0x00;
 pub const IRP_MJ_CREATE_NAMED_PIPE: u8 = 0x01;
 pub const IRP_MJ_SET_INFORMATION: u8 = 0x06;
+pub const IRP_MJ_DIRECTORY_CONTROL: u8 = 0x0C;
 pub const IRP_MJ_OPERATION_END: u8 = 0x80;
+pub const IRP_MN_QUERY_DIRECTORY: u8 = 0x01;
+
+pub const SL_RESTART_SCAN: u8 = 0x01;
+pub const SL_RETURN_SINGLE_ENTRY: u8 = 0x02;
+
+pub const FLT_STREAMHANDLE_CONTEXT: u16 = 0x0010;
+pub const FLT_CONTEXT_END: u16 = 0xFFFF;
+pub const FLT_SET_CONTEXT_REPLACE_IF_EXISTS: u32 = 0;
+pub const NON_PAGED_POOL_NX: u32 = 512;
+
+pub const MDL_MAPPED_TO_SYSTEM_VA: i16 = 0x0001;
+pub const MDL_SOURCE_IS_NONPAGED_POOL: i16 = 0x0004;
+pub const NORMAL_PAGE_PRIORITY_NO_EXECUTE: u32 = 16 | 0x4000_0000;
+pub const MM_CACHED: u32 = 1;
 
 pub const FLT_PREOP_SUCCESS_NO_CALLBACK: i32 = 1;
 pub const FLT_PREOP_COMPLETE: i32 = 4;
@@ -248,6 +266,62 @@ pub struct DuplicateExtentsData {
     pub target_file_offset: i64,
     pub byte_count: i64,
 }
+
+/// Exact x64 `FLT_CONTEXT_REGISTRATION` layout (`fltKernel.h`).
+#[repr(C)]
+pub struct FltContextRegistration {
+    pub context_type: u16,
+    pub flags: u16,
+    pub _pad0: u32,
+    pub context_cleanup_callback: Option<unsafe extern "system" fn(*mut c_void, u16)>,
+    pub size: usize,
+    pub pool_tag: u32,
+    pub _pad1: u32,
+    pub context_allocate_callback: *const c_void,
+    pub context_free_callback: *const c_void,
+    pub reserved1: *const c_void,
+}
+
+// SAFETY: Static registration metadata containing only constants and function pointers.
+unsafe impl Sync for FltContextRegistration {}
+
+/// Exact x64 `FLT_PARAMETERS.DirectoryControl.QueryDirectory` layout (`fltKernel.h`).
+#[repr(C)]
+pub struct FltQueryDirectoryParams {
+    pub length: u32,
+    pub _pad0: u32,
+    pub file_name: *mut UnicodeString,
+    pub file_information_class: u32,
+    pub _pad1: u32,
+    pub file_index: u32,
+    pub _pad2: u32,
+    pub directory_buffer: *mut c_void,
+    pub mdl_address: *mut Mdl,
+}
+
+/// Exact x64 `MDL` header layout (`wdm.h`).
+#[repr(C)]
+pub struct Mdl {
+    pub next: *mut Mdl,
+    pub size: i16,
+    pub mdl_flags: i16,
+    pub _pad0: u32,
+    pub process: *mut c_void,
+    pub mapped_system_va: *mut c_void,
+    pub start_va: *mut c_void,
+    pub byte_count: u32,
+    pub byte_offset: u32,
+}
+
+const _: () = assert!(offset_of!(FltQueryDirectoryParams, file_name) == 8);
+const _: () = assert!(offset_of!(FltQueryDirectoryParams, file_information_class) == 16);
+const _: () = assert!(offset_of!(FltQueryDirectoryParams, file_index) == 24);
+const _: () = assert!(offset_of!(FltQueryDirectoryParams, directory_buffer) == 32);
+const _: () = assert!(offset_of!(FltQueryDirectoryParams, mdl_address) == 40);
+const _: () = assert!(offset_of!(Mdl, mapped_system_va) == 24);
+const _: () = assert!(offset_of!(FltContextRegistration, context_cleanup_callback) == 8);
+const _: () = assert!(offset_of!(FltContextRegistration, size) == 16);
+const _: () = assert!(offset_of!(FltContextRegistration, pool_tag) == 24);
 
 /// Exact x64 `FLT_PARAMETERS.SetFileInformation` layout (`fltKernel.h`).
 #[repr(C)]
@@ -520,6 +594,27 @@ unsafe extern "system" {
         output_buffer_length: u32,
     ) -> NtStatus;
     pub fn ZwClose(handle: *mut c_void) -> NtStatus;
+    pub fn ZwQueryDirectoryFile(
+        file_handle: *mut c_void,
+        event: *mut c_void,
+        apc_routine: *const c_void,
+        apc_context: *mut c_void,
+        io_status_block: *mut IoStatusBlock,
+        file_information: *mut c_void,
+        length: u32,
+        file_information_class: u32,
+        return_single_entry: Boolean,
+        file_name: *const UnicodeString,
+        restart_scan: Boolean,
+    ) -> NtStatus;
+    pub fn MmMapLockedPagesSpecifyCache(
+        memory_descriptor_list: *mut Mdl,
+        access_mode: i8,
+        cache_type: u32,
+        requested_address: *mut c_void,
+        bug_check_on_failure: u32,
+        priority: u32,
+    ) -> *mut c_void;
 
     pub fn FltRegisterFilter(
         driver: *mut c_void,
@@ -572,6 +667,27 @@ unsafe extern "system" {
     ) -> NtStatus;
     pub fn FltReleaseFileNameInformation(file_name_information: *mut FltFileNameInformation);
     pub fn FltSetCallbackDataDirty(callback_data: *mut FltCallbackData);
+    pub fn FltLockUserBuffer(callback_data: *mut FltCallbackData) -> NtStatus;
+    pub fn FltAllocateContext(
+        filter: *mut c_void,
+        context_type: u16,
+        context_size: usize,
+        pool_type: u32,
+        returned_context: *mut *mut c_void,
+    ) -> NtStatus;
+    pub fn FltSetStreamHandleContext(
+        instance: *mut c_void,
+        file_object: *mut c_void,
+        operation: u32,
+        new_context: *mut c_void,
+        old_context: *mut *mut c_void,
+    ) -> NtStatus;
+    pub fn FltGetStreamHandleContext(
+        instance: *mut c_void,
+        file_object: *mut c_void,
+        context: *mut *mut c_void,
+    ) -> NtStatus;
+    pub fn FltReleaseContext(context: *mut c_void);
 
     #[cfg(not(test))]
     pub fn KeBugCheckEx(

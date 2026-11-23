@@ -180,6 +180,25 @@ impl BoxTable {
         })
     }
 
+    /// Returns `true` if a direct Base child `child_upper` inside `dir_upper`
+    /// is hidden by a tombstone or opaque directory in `pid`'s sandbox.
+    pub fn is_cow_base_child_hidden(
+        &self,
+        pid: u32,
+        dir_upper: &[u16],
+        child_upper: &[u16],
+    ) -> bool {
+        self.with_shared(|t| {
+            let Some(pe) = t.pids.iter().find(|p| p.pid == pid) else {
+                return false;
+            };
+            let Some(bx) = t.boxes.iter().find(|b| b.box_id == pe.box_id) else {
+                return false;
+            };
+            bx.overlay.is_base_child_hidden(dir_upper, child_upper)
+        })
+    }
+
     /// Marks `base_upper` as having a zero-byte Delta delete stub.
     pub fn mark_cow_delete_stub(&self, pid: u32, base_upper: Vec<u16>) {
         self.with_exclusive(|t| {

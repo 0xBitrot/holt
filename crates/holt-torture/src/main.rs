@@ -420,6 +420,41 @@ fn main() {
                 Ok(())
             })(),
         );
+
+        // 5. Merged directory enumeration: must show Delta-modified/new/renamed files
+        //    with zero duplicates and hide tombstoned Base files (`cow_del.txt`, `cow_ren_src.txt`).
+        record(
+            "cow_dir_enum_merged_view",
+            (|| -> Result<(), String> {
+                let mut names: Vec<String> = Vec::new();
+                let mut base_size: Option<u64> = None;
+                for entry in fs::read_dir(&cow_root).map_err(|e| format!("read_dir failed: {e}"))? {
+                    let entry = entry.map_err(|e| format!("dir entry err: {e}"))?;
+                    let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                    if name == "cow_base.txt" {
+                        base_size = entry.metadata().ok().map(|m| m.len());
+                    }
+                    names.push(name);
+                }
+                names.sort();
+                let expected = vec![
+                    "cow_base.txt".to_string(),
+                    "cow_new.txt".to_string(),
+                    "cow_ren_dst.txt".to_string(),
+                ];
+                if names != expected {
+                    return Err(format!(
+                        "merged dir view mismatch: got {names:?}, expected {expected:?}"
+                    ));
+                }
+                if base_size != Some(19) {
+                    return Err(format!(
+                        "cow_base.txt reported wrong size in dir listing: {base_size:?} (expected 19)"
+                    ));
+                }
+                Ok(())
+            })(),
+        );
     }
 
     if let Some(deny) = &cfg.deny_file {
