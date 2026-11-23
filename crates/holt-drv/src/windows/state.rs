@@ -6,7 +6,7 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use holt_abi::{MountMode, NetworkMode, PolicyBlobView, ReplyStatsPayload, TierMode};
-use holt_vfs_core::{CanonicalNtPath, MountResolution};
+use holt_vfs_core::{BoxOverlayIndex, CanonicalNtPath, MountResolution};
 
 use super::ffi::{
     ExAcquireSpinLockExclusive, ExAcquireSpinLockShared, ExReleaseSpinLockExclusive,
@@ -18,7 +18,9 @@ pub struct BoxEntry {
     pub box_id: [u8; 16],
     pub network_mode: NetworkMode,
     pub _tier_mode: TierMode,
+    pub box_root_upper: Vec<u16>,
     pub policy_blob: Vec<u8>,
+    pub overlay: BoxOverlayIndex,
     pub hid_allowlist: Vec<Vec<u16>>,
     pub active_processes: AtomicU32,
     pub denied_opens: AtomicU32,
@@ -153,7 +155,74 @@ impl BoxTable {
         });
     }
 
+    /// Returns the sandbox UUID and canonical uppercase `box_root` owning `pid`.
+    pub fn box_context_for_pid(&self, pid: u32) -> Option<([u8; 16], Vec<u16>)> {
+        self.with_shared(|t| {
+            let pe = t.pids.iter().find(|p| p.pid == pid)?;
+            let bx = t.boxes.iter().find(|b| b.box_id == pe.box_id)?;
+            let mut root = Vec::new();
+            root.try_reserve_exact(bx.box_root_upper.len()).ok()?;
+            root.extend_from_slice(&bx.box_root_upper);
+            Some((bx.box_id, root))
+        })
+    }
+
+    /// Queries the CoW overlay state (`is_promoted`, `is_base_hidden`, `is_delete_stub`).
+    pub fn cow_state_for_pid(&self, pid: u32, base_upper: &[u16]) -> Option<(bool, bool, bool)> {
+        self.with_shared(|t| {
+            let pe = t.pids.iter().find(|p| p.pid == pid)?;
+            let bx = t.boxes.iter().find(|b| b.box_id == pe.box_id)?;
+            Some((
+                bx.overlay.is_promoted(base_upper),
+                bx.overlay.is_base_hidden(base_upper),
+                bx.overlay.is_delete_stub(base_upper),
+            ))
+        })
+    }
+
+    /// Marks `base_upper` as having a zero-byte Delta delete stub.
+    pub fn mark_cow_delete_stub(&self, pid: u32, base_upper: Vec<u16>) {
+        self.with_exclusive(|t| {
+            if let Some(pe) = t.pids.iter().find(|p| p.pid == pid)
+                && let Some(bx) = t.boxes.iter_mut().find(|b| b.box_id == pe.box_id)
+            {
+                bx.overlay.mark_delete_stub(base_upper);
+            }
+        });
+    }
+
+    /// Marks `base_upper` as promoted in Delta and updates box telemetry.
+    pub fn mark_cow_promoted(&self, pid: u32, base_upper: Vec<u16>, is_dir: bool) {
+        self.with_exclusive(|t| {
+            if let Some(pe) = t.pids.iter().find(|p| p.pid == pid)
+                && let Some(bx) = t.boxes.iter_mut().find(|b| b.box_id == pe.box_id)
+            {
+                let was_promoted = bx.overlay.is_promoted(&base_upper);
+                bx.overlay.mark_promoted(base_upper, is_dir);
+                if !was_promoted {
+                    bx.cow_promotions.fetch_add(1, Ordering::Relaxed);
+                }
+                bx.tombstone_count
+                    .store(bx.overlay.tombstone_count() as u64, Ordering::Relaxed);
+            }
+        });
+    }
+
+    /// Marks `base_upper` as tombstoned (metadata-only delete) and updates box telemetry.
+    pub fn mark_cow_tombstone(&self, pid: u32, base_upper: Vec<u16>) {
+        self.with_exclusive(|t| {
+            if let Some(pe) = t.pids.iter().find(|p| p.pid == pid)
+                && let Some(bx) = t.boxes.iter_mut().find(|b| b.box_id == pe.box_id)
+            {
+                bx.overlay.mark_tombstone(base_upper);
+                bx.tombstone_count
+                    .store(bx.overlay.tombstone_count() as u64, Ordering::Relaxed);
+            }
+        });
+    }
+
     /// Registers a newly suspended root process and its validated mount policy.
+    #[allow(clippy::too_many_arguments)]
     pub fn register_box(
         &self,
         box_id: [u8; 16],
@@ -161,6 +230,7 @@ impl BoxTable {
         creation_time: u64,
         network_mode: NetworkMode,
         tier_mode: TierMode,
+        box_root_upper: Vec<u16>,
         policy_blob: Vec<u8>,
     ) -> NtStatus {
         self.with_exclusive(|t| {
@@ -176,7 +246,9 @@ impl BoxTable {
                 box_id,
                 network_mode,
                 _tier_mode: tier_mode,
+                box_root_upper,
                 policy_blob,
+                overlay: BoxOverlayIndex::new(),
                 hid_allowlist: Vec::new(),
                 active_processes: AtomicU32::new(1),
                 denied_opens: AtomicU32::new(0),

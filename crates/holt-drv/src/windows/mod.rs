@@ -5,6 +5,7 @@
 //! outbound handle stripping, and WFP network kill-switch callouts with
 //! deterministic reverse-order teardown on unload.
 
+mod cow;
 mod ffi;
 mod flt;
 mod ob_guard;
@@ -23,8 +24,9 @@ use ffi::{
     ExAllocatePool2, ExFreePoolWithTag, FLT_REGISTRATION_VERSION,
     FLTFL_REGISTRATION_SUPPORT_NPFS_MSFS, FltOperationRegistration, FltRegisterFilter,
     FltRegistration, FltStartFiltering, FltUnregisterFilter, IRP_MJ_CREATE,
-    IRP_MJ_CREATE_NAMED_PIPE, IRP_MJ_OPERATION_END, NtStatus, POOL_FLAG_NON_PAGED, POOL_TAG,
-    STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER, STATUS_SUCCESS,
+    IRP_MJ_CREATE_NAMED_PIPE, IRP_MJ_OPERATION_END, IRP_MJ_SET_INFORMATION, NtStatus,
+    POOL_FLAG_NON_PAGED, POOL_TAG, STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER,
+    STATUS_SUCCESS,
 };
 use state::BOX_TABLE;
 use wfp::WfpHandles;
@@ -79,7 +81,7 @@ struct DriverState {
 
 static DRIVER_STATE: AtomicPtr<DriverState> = AtomicPtr::new(null_mut());
 
-static FLT_OPERATIONS: [FltOperationRegistration; 3] = [
+static FLT_OPERATIONS: [FltOperationRegistration; 4] = [
     FltOperationRegistration {
         major_function: IRP_MJ_CREATE,
         flags: 0,
@@ -91,6 +93,13 @@ static FLT_OPERATIONS: [FltOperationRegistration; 3] = [
         major_function: IRP_MJ_CREATE_NAMED_PIPE,
         flags: 0,
         pre_operation: Some(flt::on_pre_create),
+        post_operation: null(),
+        reserved1: null(),
+    },
+    FltOperationRegistration {
+        major_function: IRP_MJ_SET_INFORMATION,
+        flags: 0,
+        pre_operation: Some(flt::on_pre_set_information),
         post_operation: null(),
         reserved1: null(),
     },

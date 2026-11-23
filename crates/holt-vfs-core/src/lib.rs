@@ -6,6 +6,7 @@
 
 extern crate alloc;
 
+pub mod delta;
 pub mod memfs;
 pub mod overlay;
 pub mod path;
@@ -13,6 +14,11 @@ pub mod pipe;
 pub mod query_dir;
 pub mod trie;
 pub mod upcase;
+
+pub use delta::{
+    BoxOverlayIndex, DeltaPathMatch, canonical_nt_utf16, classify_delta_path, delta_ancestor_dirs,
+    map_base_to_delta,
+};
 
 pub use holt_abi::MountMode;
 pub use memfs::{FsEntry, ListedEntry, MemFs, VfsError};

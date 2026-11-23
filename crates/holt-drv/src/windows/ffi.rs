@@ -18,6 +18,7 @@ pub const STATUS_SUCCESS: NtStatus = 0;
 pub const STATUS_REPARSE: NtStatus = 0x0000_0104;
 pub const IO_REPARSE: usize = 0;
 pub const STATUS_INVALID_PARAMETER: NtStatus = 0xC000_000Du32 as i32;
+pub const STATUS_END_OF_FILE: NtStatus = 0xC000_0011u32 as i32;
 pub const STATUS_ACCESS_DENIED: NtStatus = 0xC000_0022u32 as i32;
 pub const STATUS_BUFFER_TOO_SMALL: NtStatus = 0xC000_0023u32 as i32;
 pub const STATUS_OBJECT_NAME_NOT_FOUND: NtStatus = 0xC000_0034u32 as i32;
@@ -26,6 +27,7 @@ pub const STATUS_INSUFFICIENT_RESOURCES: NtStatus = 0xC000_009Au32 as i32;
 
 pub const IRP_MJ_CREATE: u8 = 0x00;
 pub const IRP_MJ_CREATE_NAMED_PIPE: u8 = 0x01;
+pub const IRP_MJ_SET_INFORMATION: u8 = 0x06;
 pub const IRP_MJ_OPERATION_END: u8 = 0x80;
 
 pub const FLT_PREOP_SUCCESS_NO_CALLBACK: i32 = 1;
@@ -47,10 +49,39 @@ pub const OB_OPERATION_HANDLE_DUPLICATE: u32 = 2;
 pub const OB_PREOP_SUCCESS: i32 = 0;
 
 pub const FILE_SUPERSEDE: u32 = 0;
+pub const FILE_OPEN: u32 = 1;
 pub const FILE_CREATE: u32 = 2;
+pub const FILE_OPEN_IF: u32 = 3;
 pub const FILE_OVERWRITE: u32 = 4;
 pub const FILE_OVERWRITE_IF: u32 = 5;
+
+pub const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
+pub const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020;
+pub const FILE_NON_DIRECTORY_FILE: u32 = 0x0000_0040;
 pub const FILE_DELETE_ON_CLOSE: u32 = 0x0000_1000;
+
+pub const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+pub const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
+pub const FILE_SHARE_VALID_FLAGS: u32 = 0x0000_0007;
+
+pub const SYNCHRONIZE: u32 = 0x0010_0000;
+pub const FILE_GENERIC_READ: u32 = 0x0012_0089;
+pub const FILE_GENERIC_WRITE: u32 = 0x0012_0116;
+
+pub const FILE_STANDARD_INFORMATION_CLASS: u32 = 5;
+pub const FILE_RENAME_INFORMATION_CLASS: u32 = 10;
+pub const FILE_LINK_INFORMATION_CLASS: u32 = 11;
+pub const FILE_DISPOSITION_INFORMATION_CLASS: u32 = 13;
+pub const FILE_END_OF_FILE_INFORMATION_CLASS: u32 = 20;
+pub const FILE_RENAME_INFORMATION_BYPASS_CLASS: u32 = 56;
+pub const FILE_LINK_INFORMATION_BYPASS_CLASS: u32 = 57;
+pub const FILE_DISPOSITION_INFORMATION_EX_CLASS: u32 = 64;
+pub const FILE_RENAME_INFORMATION_EX_CLASS: u32 = 65;
+pub const FILE_RENAME_INFORMATION_EX_BYPASS_CLASS: u32 = 66;
+pub const FILE_LINK_INFORMATION_EX_CLASS: u32 = 72;
+pub const FILE_LINK_INFORMATION_EX_BYPASS_CLASS: u32 = 73;
+
+pub const FSCTL_DUPLICATE_EXTENTS_TO_FILE: u32 = 0x0009_8344;
 
 pub const WRITE_ACCESS_MASK: u32 = 0x4000_0000 // GENERIC_WRITE
     | 0x1000_0000 // GENERIC_ALL
@@ -194,6 +225,58 @@ pub struct FltCreateParameters {
     pub ea_buffer: *mut c_void,
     pub allocation_size: i64,
 }
+
+#[repr(C)]
+pub struct FileStandardInformation {
+    pub allocation_size: i64,
+    pub end_of_file: i64,
+    pub number_of_links: u32,
+    pub delete_pending: u8,
+    pub directory: u8,
+    pub _pad: [u8; 2],
+}
+
+#[repr(C)]
+pub struct FileEndOfFileInformation {
+    pub end_of_file: i64,
+}
+
+#[repr(C)]
+pub struct DuplicateExtentsData {
+    pub file_handle: *mut c_void,
+    pub source_file_offset: i64,
+    pub target_file_offset: i64,
+    pub byte_count: i64,
+}
+
+/// Exact x64 `FLT_PARAMETERS.SetFileInformation` layout (`fltKernel.h`).
+#[repr(C)]
+pub struct FltSetFileInformationParams {
+    pub length: u32,
+    pub _pad0: u32,
+    pub file_information_class: u32,
+    pub _pad1: u32,
+    pub parent_of_target: *mut c_void,
+    pub delete_handle_or_flags: usize,
+    pub info_buffer: *mut c_void,
+}
+
+/// Layout of `FILE_RENAME_INFORMATION` / `FILE_RENAME_INFORMATION_EX` on x64 (`ntifs.h`).
+#[repr(C)]
+pub struct FileRenameInformationHeader {
+    pub flags_or_replace: u32,
+    pub _pad0: u32,
+    pub root_directory: *mut c_void,
+    pub file_name_length: u32,
+    pub file_name: [u16; 1],
+}
+
+const _: () = assert!(offset_of!(FileRenameInformationHeader, root_directory) == 8);
+const _: () = assert!(offset_of!(FileRenameInformationHeader, file_name_length) == 16);
+const _: () = assert!(offset_of!(FileRenameInformationHeader, file_name) == 20);
+const _: () = assert!(size_of::<FileStandardInformation>() == 24);
+const _: () = assert!(offset_of!(FltSetFileInformationParams, file_information_class) == 8);
+const _: () = assert!(offset_of!(FltSetFileInformationParams, info_buffer) == 32);
 
 #[repr(C)]
 pub struct FltIoParameterBlock {
@@ -375,6 +458,69 @@ unsafe extern "system" {
         file_name_length: u16,
     ) -> NtStatus;
 
+    pub fn ZwCreateFile(
+        file_handle: *mut *mut c_void,
+        desired_access: u32,
+        object_attributes: *mut ObjectAttributes,
+        io_status_block: *mut IoStatusBlock,
+        allocation_size: *const i64,
+        file_attributes: u32,
+        share_access: u32,
+        create_disposition: u32,
+        create_options: u32,
+        ea_buffer: *mut c_void,
+        ea_length: u32,
+    ) -> NtStatus;
+    pub fn ZwReadFile(
+        file_handle: *mut c_void,
+        event: *mut c_void,
+        apc_routine: *const c_void,
+        apc_context: *mut c_void,
+        io_status_block: *mut IoStatusBlock,
+        buffer: *mut c_void,
+        length: u32,
+        byte_offset: *const i64,
+        key: *const u32,
+    ) -> NtStatus;
+    pub fn ZwWriteFile(
+        file_handle: *mut c_void,
+        event: *mut c_void,
+        apc_routine: *const c_void,
+        apc_context: *mut c_void,
+        io_status_block: *mut IoStatusBlock,
+        buffer: *const c_void,
+        length: u32,
+        byte_offset: *const i64,
+        key: *const u32,
+    ) -> NtStatus;
+    pub fn ZwQueryInformationFile(
+        file_handle: *mut c_void,
+        io_status_block: *mut IoStatusBlock,
+        file_information: *mut c_void,
+        length: u32,
+        file_information_class: u32,
+    ) -> NtStatus;
+    pub fn ZwSetInformationFile(
+        file_handle: *mut c_void,
+        io_status_block: *mut IoStatusBlock,
+        file_information: *const c_void,
+        length: u32,
+        file_information_class: u32,
+    ) -> NtStatus;
+    pub fn ZwFsControlFile(
+        file_handle: *mut c_void,
+        event: *mut c_void,
+        apc_routine: *const c_void,
+        apc_context: *mut c_void,
+        io_status_block: *mut IoStatusBlock,
+        fs_control_code: u32,
+        input_buffer: *const c_void,
+        input_buffer_length: u32,
+        output_buffer: *mut c_void,
+        output_buffer_length: u32,
+    ) -> NtStatus;
+    pub fn ZwClose(handle: *mut c_void) -> NtStatus;
+
     pub fn FltRegisterFilter(
         driver: *mut c_void,
         registration: *const FltRegistration,
@@ -415,7 +561,17 @@ unsafe extern "system" {
         name_options: u32,
         file_name_information: *mut *mut FltFileNameInformation,
     ) -> NtStatus;
+    pub fn FltGetDestinationFileNameInformation(
+        instance: *mut c_void,
+        file_object: *mut c_void,
+        root_directory: *mut c_void,
+        file_name: *const u16,
+        file_name_length: u32,
+        name_options: u32,
+        ret_file_name_information: *mut *mut FltFileNameInformation,
+    ) -> NtStatus;
     pub fn FltReleaseFileNameInformation(file_name_information: *mut FltFileNameInformation);
+    pub fn FltSetCallbackDataDirty(callback_data: *mut FltCallbackData);
 
     #[cfg(not(test))]
     pub fn KeBugCheckEx(

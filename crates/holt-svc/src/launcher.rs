@@ -13,15 +13,17 @@ use holt_policy::{ExpansionContext, Profile, compile_profile};
 use windows_sys::Win32::Foundation::{
     CloseHandle, FILETIME, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
 };
-use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
+use windows_sys::Win32::Security::Authorization::{
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW, SDDL_REVISION_1,
+};
 use windows_sys::Win32::Security::{
     CreateRestrictedToken, DISABLE_MAX_PRIVILEGE, DuplicateTokenEx, GetTokenInformation,
-    LookupAccountSidW, SID_AND_ATTRIBUTES, SecurityIdentification, SetTokenInformation,
-    TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE,
-    TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER, TokenIntegrityLevel, TokenPrimary,
-    TokenSessionId, TokenUser,
+    LookupAccountSidW, SECURITY_ATTRIBUTES, SID_AND_ATTRIBUTES, SecurityIdentification,
+    SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY,
+    TOKEN_DUPLICATE, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER, TokenIntegrityLevel,
+    TokenPrimary, TokenSessionId, TokenUser,
 };
-use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;
+use windows_sys::Win32::Storage::FileSystem::{CreateDirectoryW, QueryDosDeviceW};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOB_OBJECT_UILIMIT_DISPLAYSETTINGS, JOB_OBJECT_UILIMIT_EXITWINDOWS,
@@ -114,13 +116,15 @@ pub fn launch_sandboxed(
 
     let job = create_job_object()?;
     let box_id = generate_box_id(caller_pid);
+    let box_id_hex = crate::rpc::format_box_id(&box_id);
+    prepare_box_delta_dirs(&box_id_hex)?;
     let box_root_nt = format!(
         r"{}\HoltBoxes\{}",
         ctx.drive_map
             .get(&'C')
             .cloned()
             .unwrap_or_else(|| r"\Device\HarddiskVolume3".to_string()),
-        crate::rpc::format_box_id(&box_id)
+        box_id_hex
     );
 
     let pi = spawn_suspended(low_token, exe_path, args, cwd)?;
@@ -662,6 +666,60 @@ fn build_command_line(exe_path: &str, args: &[String]) -> Vec<u16> {
         }
     }
     to_wide_nul(&cmd)
+}
+
+fn prepare_box_delta_dirs(box_id_hex: &str) -> Result<(), String> {
+    // Parent `C:\HoltBoxes` allows traverse for everyone (`RX`); per-box root and
+    // `FS` carry inheritable Low-IL writable DACL/SACL so reparsed CoW opens succeed
+    // under Low-IL tokens while `holt.sys` blocks cross-box access in Ring 0.
+    create_dir_with_sddl(
+        r"C:\HoltBoxes",
+        "D:(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)(A;;GRGX;;;WD)",
+    )?;
+    let box_dir = format!(r"C:\HoltBoxes\{box_id_hex}");
+    let low_rw_sddl = "D:(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)(A;OICI;GA;;;WD)S:(ML;OICI;NW;;;LW)";
+    create_dir_with_sddl(&box_dir, low_rw_sddl)?;
+    create_dir_with_sddl(&format!(r"{box_dir}\FS"), low_rw_sddl)?;
+    Ok(())
+}
+
+fn create_dir_with_sddl(path: &str, sddl: &str) -> Result<(), String> {
+    const ERROR_ALREADY_EXISTS: u32 = 183;
+    let sddl_wide = to_wide_nul(sddl);
+    let mut sd: *mut c_void = null_mut();
+    // SAFETY: Valid NUL-terminated SDDL string; freed by `LocalMemGuard`.
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl_wide.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            null_mut(),
+        )
+    } == 0
+    {
+        return Err(format!(
+            "ConvertStringSecurityDescriptorToSecurityDescriptorW failed for {path}: Win32 error {}",
+            unsafe { GetLastError() }
+        ));
+    }
+    let _sd_guard = LocalMemGuard(sd);
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd,
+        bInheritHandle: 0,
+    };
+    let path_wide = to_wide_nul(path);
+    // SAFETY: Valid NUL-terminated UTF-16 path and `SECURITY_ATTRIBUTES`.
+    let ok = unsafe { CreateDirectoryW(path_wide.as_ptr(), &sa) };
+    if ok == 0 {
+        let err = unsafe { GetLastError() };
+        if err != ERROR_ALREADY_EXISTS {
+            return Err(format!(
+                "CreateDirectoryW({path}) failed: Win32 error {err}"
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn generate_box_id(caller_pid: u32) -> [u8; 16] {

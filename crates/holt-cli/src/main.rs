@@ -71,8 +71,13 @@ fn main() {
             println!("box={box_id_hex} root_pid={root_pid}");
             if let Some(s) = stats {
                 println!(
-                    "stats: denied_opens={} blocked_net_flows={} blocked_hid_opens={} active_processes={}",
-                    s.denied_opens, s.blocked_net_flows, s.blocked_hid_opens, s.active_processes
+                    "stats: denied_opens={} blocked_net_flows={} blocked_hid_opens={} cow_promotions={} tombstones={} active_processes={}",
+                    s.denied_opens,
+                    s.blocked_net_flows,
+                    s.blocked_hid_opens,
+                    s.cow_promotions,
+                    s.tombstone_count,
+                    s.active_processes
                 );
             }
             if let Some(code) = exit_code {

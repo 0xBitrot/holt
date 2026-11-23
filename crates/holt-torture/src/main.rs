@@ -16,6 +16,7 @@ struct Config {
     child_probe: bool,
     ro_file: Option<String>,
     rw_dir: Option<String>,
+    cow_dir: Option<String>,
     deny_file: Option<String>,
     host_pid: Option<u32>,
     loopback_port: Option<u16>,
@@ -28,6 +29,7 @@ fn parse_args() -> Config {
         child_probe: false,
         ro_file: None,
         rw_dir: None,
+        cow_dir: None,
         deny_file: None,
         host_pid: None,
         loopback_port: None,
@@ -46,6 +48,10 @@ fn parse_args() -> Config {
             }
             "--rw-dir" => {
                 cfg.rw_dir = args.get(i + 1).cloned();
+                i += 2;
+            }
+            "--cow-dir" => {
+                cfg.cow_dir = args.get(i + 1).cloned();
                 i += 2;
             }
             "--deny-file" => {
@@ -340,6 +346,79 @@ fn main() {
             "direct_rw_write",
             fs::write(&save_path, b"holt-save-ok")
                 .map_err(|e| format!("failed writing DirectRw save file: {e}")),
+        );
+    }
+
+    if let Some(cow) = &cfg.cow_dir {
+        let cow_root = PathBuf::from(cow);
+
+        // 1. Modify an existing Base file via append -> must promote to Delta while Base stays untouched.
+        let base_file = cow_root.join("cow_base.txt");
+        record(
+            "cow_modify_preserves_host_base",
+            (|| -> Result<(), String> {
+                let mut f = OpenOptions::new()
+                    .append(true)
+                    .open(&base_file)
+                    .map_err(|e| format!("open append failed: {e}"))?;
+                f.write_all(b"+DELTA")
+                    .map_err(|e| format!("append write failed: {e}"))?;
+                drop(f);
+                let got =
+                    fs::read_to_string(&base_file).map_err(|e| format!("re-read failed: {e}"))?;
+                if got.trim() != "HOST-ORIGINAL+DELTA" {
+                    return Err(format!("unexpected CoW contents: {got:?}"));
+                }
+                Ok(())
+            })(),
+        );
+
+        // 2. Create a brand-new file inside OverlayCoW -> visible inside box, absent on host.
+        let new_file = cow_root.join("cow_new.txt");
+        record(
+            "cow_create_in_delta",
+            (|| -> Result<(), String> {
+                fs::write(&new_file, b"delta-only-file")
+                    .map_err(|e| format!("create failed: {e}"))?;
+                let got =
+                    fs::read_to_string(&new_file).map_err(|e| format!("read new failed: {e}"))?;
+                if got != "delta-only-file" {
+                    return Err(format!("unexpected new file contents: {got:?}"));
+                }
+                Ok(())
+            })(),
+        );
+
+        // 3. Delete an existing Base file -> metadata tombstone hides it in box while host keeps it.
+        let del_file = cow_root.join("cow_del.txt");
+        record(
+            "cow_delete_tombstone_preserves_host",
+            (|| -> Result<(), String> {
+                fs::remove_file(&del_file).map_err(|e| format!("remove_file failed: {e}"))?;
+                match fs::read(&del_file) {
+                    Ok(_) => Err("deleted Base file was still readable inside box".to_string()),
+                    Err(_) => Ok(()),
+                }
+            })(),
+        );
+
+        // 4. Rename an existing Base file inside OverlayCoW -> dst readable, src hidden, host untouched.
+        let ren_src = cow_root.join("cow_ren_src.txt");
+        let ren_dst = cow_root.join("cow_ren_dst.txt");
+        record(
+            "cow_rename_preserves_host",
+            (|| -> Result<(), String> {
+                fs::rename(&ren_src, &ren_dst).map_err(|e| format!("rename failed: {e}"))?;
+                if fs::read(&ren_src).is_ok() {
+                    return Err("renamed source still readable inside box".to_string());
+                }
+                let got = fs::read_to_string(&ren_dst)
+                    .map_err(|e| format!("read renamed dst failed: {e}"))?;
+                if got.trim() != "RENAME-ME" {
+                    return Err(format!("unexpected renamed contents: {got:?}"));
+                }
+                Ok(())
+            })(),
         );
     }
 

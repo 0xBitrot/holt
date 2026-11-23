@@ -288,6 +288,32 @@ unsafe extern "system" fn on_message(
                 );
             }
 
+            // Parse and canonicalize `box_root_utf16le` into uppercase `\DEVICE\...`.
+            let mut raw_root_units: Vec<u16> = Vec::new();
+            if raw_root_units
+                .try_reserve_exact(payload.box_root_utf16le.len() / 2)
+                .is_err()
+            {
+                return STATUS_INSUFFICIENT_RESOURCES;
+            }
+            for &pair in payload.box_root_utf16le.as_chunks::<2>().0 {
+                raw_root_units.push(u16::from_le_bytes(pair));
+            }
+            let Ok(parsed_root) = holt_vfs_core::CanonicalNtPath::parse_utf16(&raw_root_units)
+            else {
+                return write_status_reply(
+                    header.seq_id,
+                    STATUS_INVALID_PARAMETER,
+                    14,
+                    output_buffer,
+                    output_buffer_len,
+                    return_output_len,
+                );
+            };
+            let Some(box_root_upper) = holt_vfs_core::canonical_nt_utf16(&parsed_root) else {
+                return STATUS_INSUFFICIENT_RESOURCES;
+            };
+
             // Copy validated policy blob out of `kbuf` into owned kernel storage.
             let blob_len = reg.policy_blob_len as usize;
             let blob_start = kbuf.len().saturating_sub(blob_len);
@@ -299,8 +325,15 @@ unsafe extern "system" fn on_message(
 
             let net = NetworkMode::from_u8(reg.network_mode).unwrap_or(NetworkMode::Offline);
             let tier = TierMode::from_u8(reg.tier_mode).unwrap_or(TierMode::Native);
-            let st =
-                BOX_TABLE.register_box(reg.box_id, reg.root_pid, actual_ctime, net, tier, blob);
+            let st = BOX_TABLE.register_box(
+                reg.box_id,
+                reg.root_pid,
+                actual_ctime,
+                net,
+                tier,
+                box_root_upper,
+                blob,
+            );
             write_status_reply(
                 header.seq_id,
                 st,
