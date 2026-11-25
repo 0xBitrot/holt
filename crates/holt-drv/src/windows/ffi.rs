@@ -27,6 +27,20 @@ pub const STATUS_BUFFER_TOO_SMALL: NtStatus = 0xC000_0023u32 as i32;
 pub const STATUS_OBJECT_NAME_NOT_FOUND: NtStatus = 0xC000_0034u32 as i32;
 pub const STATUS_OBJECT_NAME_COLLISION: NtStatus = 0xC000_0035u32 as i32;
 pub const STATUS_INSUFFICIENT_RESOURCES: NtStatus = 0xC000_009Au32 as i32;
+pub const STATUS_CALLBACK_BYPASS: NtStatus = 0xC000_0503u32 as i32;
+
+pub const REG_NT_PRE_DELETE_KEY: usize = 0;
+pub const REG_NT_PRE_CREATE_KEY_EX: usize = 26;
+pub const REG_NT_PRE_OPEN_KEY_EX: usize = 28;
+
+pub const KEY_ALL_ACCESS: u32 = 0x000F_003F;
+pub const KEY_WRITE_MASK: u32 = 0x0000_0002 // KEY_SET_VALUE
+    | 0x0000_0004 // KEY_CREATE_SUB_KEY
+    | 0x0001_0000 // DELETE
+    | 0x0004_0000 // WRITE_DAC
+    | 0x0008_0000 // WRITE_OWNER
+    | 0x4000_0000 // GENERIC_WRITE
+    | 0x1000_0000; // GENERIC_ALL
 
 pub const IRP_MJ_CREATE: u8 = 0x00;
 pub const IRP_MJ_CREATE_NAMED_PIPE: u8 = 0x01;
@@ -266,6 +280,46 @@ pub struct DuplicateExtentsData {
     pub target_file_offset: i64,
     pub byte_count: i64,
 }
+
+/// Exact x64 `REG_CREATE_KEY_INFORMATION_V1` / `REG_OPEN_KEY_INFORMATION_V1` (`wdm.h`).
+#[repr(C)]
+pub struct RegCreateKeyInformationV1 {
+    pub complete_name: *mut UnicodeString,
+    pub root_object: *mut c_void,
+    pub object_type: *mut c_void,
+    pub options: u32,
+    pub _pad0: u32,
+    pub class: *mut UnicodeString,
+    pub security_descriptor: *mut c_void,
+    pub security_qos: *mut c_void,
+    pub desired_access: u32,
+    pub granted_access: u32,
+    pub disposition: *mut u32,
+    pub result_object: *mut *mut c_void,
+    pub call_context: *mut c_void,
+    pub root_object_context: *mut c_void,
+    pub transaction: *mut c_void,
+    pub version: usize,
+    pub remaining_name: *mut UnicodeString,
+    pub wow64_flags: u32,
+    pub attributes: u32,
+    pub check_access_mode: i8,
+}
+
+#[repr(C)]
+pub struct RegDeleteKeyInformation {
+    pub object: *mut c_void,
+    pub call_context: *mut c_void,
+    pub object_context: *mut c_void,
+    pub reserved: *mut c_void,
+}
+
+const _: () = assert!(offset_of!(RegCreateKeyInformationV1, root_object) == 8);
+const _: () = assert!(offset_of!(RegCreateKeyInformationV1, options) == 24);
+const _: () = assert!(offset_of!(RegCreateKeyInformationV1, desired_access) == 56);
+const _: () = assert!(offset_of!(RegCreateKeyInformationV1, granted_access) == 60);
+const _: () = assert!(offset_of!(RegCreateKeyInformationV1, disposition) == 64);
+const _: () = assert!(offset_of!(RegCreateKeyInformationV1, result_object) == 72);
 
 /// Exact x64 `FLT_CONTEXT_REGISTRATION` layout (`fltKernel.h`).
 #[repr(C)]
@@ -594,6 +648,46 @@ unsafe extern "system" {
         output_buffer_length: u32,
     ) -> NtStatus;
     pub fn ZwClose(handle: *mut c_void) -> NtStatus;
+    pub fn ZwCreateKey(
+        key_handle: *mut *mut c_void,
+        desired_access: u32,
+        object_attributes: *mut ObjectAttributes,
+        title_index: u32,
+        class: *mut UnicodeString,
+        create_options: u32,
+        disposition: *mut u32,
+    ) -> NtStatus;
+    pub fn ZwOpenKey(
+        key_handle: *mut *mut c_void,
+        desired_access: u32,
+        object_attributes: *mut ObjectAttributes,
+    ) -> NtStatus;
+    pub fn ObReferenceObjectByHandle(
+        handle: *mut c_void,
+        desired_access: u32,
+        object_type: *mut c_void,
+        access_mode: i8,
+        object: *mut *mut c_void,
+        handle_information: *mut c_void,
+    ) -> NtStatus;
+    pub fn ExGetPreviousMode() -> i8;
+    pub fn CmRegisterCallbackEx(
+        function: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) -> NtStatus,
+        altitude: *const UnicodeString,
+        driver: *mut c_void,
+        context: *mut c_void,
+        cookie: *mut i64,
+        reserved: *mut c_void,
+    ) -> NtStatus;
+    pub fn CmUnRegisterCallback(cookie: i64) -> NtStatus;
+    pub fn CmCallbackGetKeyObjectIDEx(
+        cookie: *mut i64,
+        object: *mut c_void,
+        object_id: *mut usize,
+        object_name: *mut *const UnicodeString,
+        flags: u32,
+    ) -> NtStatus;
+    pub fn CmCallbackReleaseKeyObjectIDEx(object_name: *const UnicodeString);
     pub fn ZwQueryDirectoryFile(
         file_handle: *mut c_void,
         event: *mut c_void,

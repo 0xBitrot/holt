@@ -11,4 +11,6 @@ pub mod hid;
 #[cfg(windows)]
 pub mod launcher;
 #[cfg(windows)]
+pub mod reg_hive;
+#[cfg(windows)]
 pub mod service;

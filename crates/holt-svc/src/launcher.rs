@@ -83,6 +83,8 @@ impl Drop for ActiveBox {
             // SAFETY: Closing Job Object with `KILL_ON_JOB_CLOSE` tears down all members.
             unsafe { CloseHandle(self.job_handle) };
         }
+        let hex = crate::rpc::format_box_id(&self.box_id);
+        let _ = crate::reg_hive::unmount_box_hive(&hex);
     }
 }
 
@@ -118,6 +120,8 @@ pub fn launch_sandboxed(
     let box_id = generate_box_id(caller_pid);
     let box_id_hex = crate::rpc::format_box_id(&box_id);
     prepare_box_delta_dirs(&box_id_hex)?;
+    crate::reg_hive::mount_box_hive(&box_id_hex)?;
+    let mut hive_guard = HiveMountGuard(Some(box_id_hex.clone()));
     let box_root_nt = format!(
         r"{}\HoltBoxes\{}",
         ctx.drive_map
@@ -198,6 +202,7 @@ pub fn launch_sandboxed(
         return Err(format!("ResumeThread failed: Win32 error {err}"));
     }
 
+    hive_guard.0 = None;
     let active = ActiveBox {
         box_id,
         name: compiled.name,
@@ -733,6 +738,15 @@ fn generate_box_id(caller_pid: u32) -> [u8; 16] {
     id[8..12].copy_from_slice(&caller_pid.to_le_bytes());
     id[12..16].copy_from_slice(&(seq as u32).to_le_bytes());
     id
+}
+
+struct HiveMountGuard(Option<String>);
+impl Drop for HiveMountGuard {
+    fn drop(&mut self) {
+        if let Some(hex) = self.0.take() {
+            let _ = crate::reg_hive::unmount_box_hive(&hex);
+        }
+    }
 }
 
 struct HandleGuard(HANDLE);

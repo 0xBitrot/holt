@@ -12,6 +12,7 @@ mod flt;
 mod ob_guard;
 mod port;
 mod process;
+mod reg;
 mod state;
 mod wfp;
 
@@ -76,6 +77,7 @@ struct DriverState {
     filter_handle: *mut c_void,
     server_port: *mut c_void,
     ob_handle: *mut c_void,
+    reg_cookie: i64,
     process_notify_registered: bool,
     wfp: WfpHandles,
 }
@@ -226,7 +228,14 @@ pub unsafe extern "system" fn DriverEntry(
         return status;
     }
 
-    // 5. Register WFP ALE connect/listen callouts.
+    // 5. Register CmRegisterCallbackEx registry virtualization.
+    let status = reg::register(driver_object, &mut st.reg_cookie);
+    if status < 0 {
+        teardown_state(state_ptr);
+        return status;
+    }
+
+    // 6. Register WFP ALE connect/listen callouts.
     let status = wfp::register(driver_object, &mut st.wfp);
     if status < 0 {
         teardown_state(state_ptr);
@@ -255,6 +264,8 @@ fn teardown_state(state_ptr: *mut DriverState) {
     let st = unsafe { &mut *state_ptr };
 
     wfp::unregister(&mut st.wfp);
+    reg::unregister(st.reg_cookie);
+    st.reg_cookie = 0;
     ob_guard::unregister(st.ob_handle);
     st.ob_handle = null_mut();
     if st.process_notify_registered {

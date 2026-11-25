@@ -21,6 +21,7 @@ pub struct BoxEntry {
     pub box_root_upper: Vec<u16>,
     pub policy_blob: Vec<u8>,
     pub overlay: BoxOverlayIndex,
+    pub reg_overlay: BoxOverlayIndex,
     pub hid_allowlist: Vec<Vec<u16>>,
     pub active_processes: AtomicU32,
     pub denied_opens: AtomicU32,
@@ -240,6 +241,44 @@ impl BoxTable {
         });
     }
 
+    /// Queries registry overlay state (`is_promoted`, `is_base_hidden`) for `key_upper`.
+    pub fn reg_state_for_pid(&self, pid: u32, key_upper: &[u16]) -> (bool, bool) {
+        self.with_shared(|t| {
+            let Some(pe) = t.pids.iter().find(|p| p.pid == pid) else {
+                return (false, false);
+            };
+            let Some(bx) = t.boxes.iter().find(|b| b.box_id == pe.box_id) else {
+                return (false, false);
+            };
+            (
+                bx.reg_overlay.is_promoted(key_upper),
+                bx.reg_overlay.is_base_hidden(key_upper),
+            )
+        })
+    }
+
+    /// Marks `key_upper` as promoted in the box's private registry hive.
+    pub fn mark_reg_promoted(&self, pid: u32, key_upper: Vec<u16>) {
+        self.with_exclusive(|t| {
+            if let Some(pe) = t.pids.iter().find(|p| p.pid == pid)
+                && let Some(bx) = t.boxes.iter_mut().find(|b| b.box_id == pe.box_id)
+            {
+                bx.reg_overlay.mark_promoted(key_upper, true);
+            }
+        });
+    }
+
+    /// Marks `key_upper` as tombstoned in the box's registry overlay index.
+    pub fn mark_reg_tombstone(&self, pid: u32, key_upper: Vec<u16>) {
+        self.with_exclusive(|t| {
+            if let Some(pe) = t.pids.iter().find(|p| p.pid == pid)
+                && let Some(bx) = t.boxes.iter_mut().find(|b| b.box_id == pe.box_id)
+            {
+                bx.reg_overlay.mark_tombstone(key_upper);
+            }
+        });
+    }
+
     /// Registers a newly suspended root process and its validated mount policy.
     #[allow(clippy::too_many_arguments)]
     pub fn register_box(
@@ -268,6 +307,7 @@ impl BoxTable {
                 box_root_upper,
                 policy_blob,
                 overlay: BoxOverlayIndex::new(),
+                reg_overlay: BoxOverlayIndex::new(),
                 hid_allowlist: Vec::new(),
                 active_processes: AtomicU32::new(1),
                 denied_opens: AtomicU32::new(0),

@@ -12,6 +12,7 @@ pub mod overlay;
 pub mod path;
 pub mod pipe;
 pub mod query_dir;
+pub mod reg;
 pub mod trie;
 pub mod upcase;
 
@@ -28,6 +29,11 @@ pub use pipe::{PipeAction, PipeDecision, classify_named_pipe, classify_named_pip
 pub use query_dir::{
     DirEntry, DirEnumCursor, DirInfoClass, PackResult, QueryDirError, pack_dir_buffer,
     parse_dir_buffer,
+};
+pub use reg::{
+    REG_KEY_ALL_ACCESS, REG_KEY_READ, RegDecision, RegOverlayMatch, box_reg_root_upper,
+    classify_reg_overlay, classify_registry_path, map_reg_to_overlay, normalize_reg_granted_access,
+    normalize_reg_path, reg_ancestor_keys,
 };
 pub use trie::{MountResolution, RadixTrie, RadixTrieBuilder};
 pub use upcase::{cmp_ignore_case, eq_ignore_case, fold_str, fold_utf16, nt_upcase_unit};
