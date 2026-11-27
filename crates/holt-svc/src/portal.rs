@@ -7,7 +7,8 @@
 //! - `Out` (`DirectRw` to the sandbox): sandbox writes export files here for
 //!   explicit host-initiated retrieval.
 
-use std::fs;
+use std::fs::{self, File};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use crate::box_store::HOLT_BOXES_ROOT;
@@ -143,6 +144,106 @@ pub fn paste_clipboard_in(
     fs::write(&dst, text.as_bytes())
         .map_err(|e| format!("failed writing clipboard portal file: {e}"))?;
     Ok((dst, text.len()))
+}
+
+/// Copies from an already-opened caller-authorized `src_file` into
+/// `C:\HoltBoxes\<box_id>\Portal\In\<safe_name>` (eliminates confused-deputy reads).
+pub fn import_from_opened_file(
+    box_id_hex: &str,
+    mut src_file: File,
+    raw_name: &str,
+) -> Result<(String, u64), String> {
+    let canonical = format_box_id(&parse_box_id(box_id_hex)?);
+    let meta = src_file
+        .metadata()
+        .map_err(|e| format!("failed reading source file metadata: {e}"))?;
+    if !meta.is_file() {
+        return Err("source is not a regular file".to_string());
+    }
+    if meta.len() > MAX_FILE_PORTAL_BYTES {
+        return Err(format!(
+            "file exceeds portal size cap ({MAX_FILE_PORTAL_BYTES} bytes)"
+        ));
+    }
+    let safe_name = validate_portal_filename(raw_name)?;
+    let in_dir = Path::new(HOLT_BOXES_ROOT)
+        .join(&canonical)
+        .join("Portal")
+        .join("In");
+    if !in_dir.is_dir() {
+        return Err(format!("box '{canonical}' portal directory not found"));
+    }
+    let dst = in_dir.join(&safe_name);
+    let mut out = File::create(&dst)
+        .map_err(|e| format!("failed creating portal file {}: {e}", dst.display()))?;
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = src_file
+            .read(&mut buf)
+            .map_err(|e| format!("failed reading host source: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > MAX_FILE_PORTAL_BYTES {
+            return Err(format!(
+                "file exceeds portal size cap ({MAX_FILE_PORTAL_BYTES} bytes)"
+            ));
+        }
+        out.write_all(&buf[..n])
+            .map_err(|e| format!("failed writing portal file: {e}"))?;
+    }
+    Ok((dst.to_string_lossy().into_owned(), total))
+}
+
+/// Copies `C:\HoltBoxes\<box_id>\Portal\Out\<src_name>` into an already-opened
+/// caller-authorized `dst_file` (eliminates confused-deputy writes).
+pub fn export_to_opened_file(
+    box_id_hex: &str,
+    src_name: &str,
+    mut dst_file: File,
+) -> Result<u64, String> {
+    let canonical = format_box_id(&parse_box_id(box_id_hex)?);
+    let safe_name = validate_portal_filename(src_name)?;
+    let src = Path::new(HOLT_BOXES_ROOT)
+        .join(&canonical)
+        .join("Portal")
+        .join("Out")
+        .join(&safe_name);
+    let mut src_file =
+        File::open(&src).map_err(|e| format!("portal export file '{safe_name}' not found: {e}"))?;
+    let meta = src_file
+        .metadata()
+        .map_err(|e| format!("failed reading export metadata: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!("portal export entry '{safe_name}' is not a file"));
+    }
+    if meta.len() > MAX_FILE_PORTAL_BYTES {
+        return Err(format!(
+            "export file exceeds portal size cap ({MAX_FILE_PORTAL_BYTES} bytes)"
+        ));
+    }
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = src_file
+            .read(&mut buf)
+            .map_err(|e| format!("failed reading portal export: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > MAX_FILE_PORTAL_BYTES {
+            return Err(format!(
+                "export file exceeds portal size cap ({MAX_FILE_PORTAL_BYTES} bytes)"
+            ));
+        }
+        dst_file
+            .write_all(&buf[..n])
+            .map_err(|e| format!("failed writing export destination: {e}"))?;
+    }
+    Ok(total)
 }
 
 pub fn import_file(

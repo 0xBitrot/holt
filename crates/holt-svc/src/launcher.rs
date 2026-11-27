@@ -17,13 +17,16 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, FILETIME, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
 };
 use windows_sys::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW, SDDL_REVISION_1,
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+    ConvertStringSidToSidW, SDDL_REVISION_1, SE_FILE_OBJECT, SetNamedSecurityInfoW,
 };
 use windows_sys::Win32::Security::{
-    CreateRestrictedToken, DISABLE_MAX_PRIVILEGE, DuplicateTokenEx, GetTokenInformation,
-    LookupAccountSidW, SECURITY_ATTRIBUTES, SID_AND_ATTRIBUTES, SecurityIdentification,
-    SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY,
-    TOKEN_DUPLICATE, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER, TokenIntegrityLevel,
+    CheckTokenMembership, CreateRestrictedToken, DACL_SECURITY_INFORMATION, DISABLE_MAX_PRIVILEGE,
+    DuplicateTokenEx, GetSecurityDescriptorDacl, GetTokenInformation, LookupAccountSidW,
+    PROTECTED_DACL_SECURITY_INFORMATION, SECURITY_ATTRIBUTES, SID_AND_ATTRIBUTES,
+    SecurityIdentification, SecurityImpersonation, SetTokenInformation, TOKEN_ADJUST_DEFAULT,
+    TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_IMPERSONATE,
+    TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER, TokenImpersonation, TokenIntegrityLevel,
     TokenPrimary, TokenSessionId, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{CreateDirectoryW, QueryDosDeviceW};
@@ -71,6 +74,7 @@ static BOX_COUNTER: AtomicU64 = AtomicU64::new(1);
 pub struct ActiveBox {
     pub box_id: [u8; 16],
     pub name: String,
+    pub owner_sid: String,
     pub root_pid: u32,
     pub job_handle: HANDLE,
     pub process_handle: HANDLE,
@@ -141,7 +145,7 @@ pub fn launch_sandboxed_with_shim(
     install_shim_dll: Option<&Path>,
 ) -> Result<LaunchOutcome, String> {
     let mut profile = Profile::from_toml(profile_toml).map_err(|e| e.to_string())?;
-    let (caller_token, username) = open_caller_token_and_user(caller_pid)?;
+    let (caller_token, username, owner_sid) = open_caller_token_and_identity(caller_pid)?;
     let _token_guard = HandleGuard(caller_token);
 
     let ctx = build_expansion_context(&username)?;
@@ -152,7 +156,7 @@ pub fn launch_sandboxed_with_shim(
     let job = create_job_object()?;
     let box_id = generate_box_id(caller_pid);
     let box_id_hex = crate::rpc::format_box_id(&box_id);
-    prepare_box_delta_dirs(&box_id_hex)?;
+    prepare_box_delta_dirs(&box_id_hex, &owner_sid)?;
 
     // Mount per-box host portal directories: `Portal\In` (ReadOnly) and `Portal\Out` (DirectRw).
     profile.mounts.push(MountRule {
@@ -165,7 +169,7 @@ pub fn launch_sandboxed_with_shim(
     });
     let compiled = compile_profile(&profile, &ctx).map_err(|e| e.to_string())?;
 
-    crate::reg_hive::mount_box_hive(&box_id_hex)?;
+    crate::reg_hive::mount_box_hive(&box_id_hex, &owner_sid)?;
     let mut hive_guard = HiveMountGuard(Some(box_id_hex.clone()));
     let box_root_nt = format!(
         r"{}\HoltBoxes\{}",
@@ -180,6 +184,7 @@ pub fn launch_sandboxed_with_shim(
         let target_session = query_token_session_id(low_token)?;
         Some(crate::desktop::create_isolated_desktop(
             &box_id_hex,
+            &owner_sid,
             target_session,
         )?)
     } else {
@@ -278,6 +283,7 @@ pub fn launch_sandboxed_with_shim(
     let active = ActiveBox {
         box_id,
         name: compiled.name,
+        owner_sid,
         root_pid: pi.dwProcessId,
         job_handle: job,
         process_handle: pi.hProcess,
@@ -325,7 +331,41 @@ pub fn launch_sandboxed_with_shim(
     }
 }
 
-fn open_caller_token_and_user(caller_pid: u32) -> Result<(HANDLE, String), String> {
+/// Resolves the canonical Windows user SID and elevated administrator status for `caller_pid`.
+pub fn resolve_caller_identity(
+    caller_pid: u32,
+) -> Result<crate::box_store::CallerIdentity, String> {
+    // SAFETY: Opens caller process with query-limited access to inspect its token.
+    let proc_handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, caller_pid) };
+    if proc_handle.is_null() {
+        return Err(format!(
+            "OpenProcess({caller_pid}) failed: Win32 error {}",
+            unsafe { GetLastError() }
+        ));
+    }
+    let _proc_guard = HandleGuard(proc_handle);
+
+    let mut raw_token: HANDLE = null_mut();
+    // SAFETY: Valid process handle; requests query+duplicate rights for admin membership check.
+    let ok =
+        unsafe { OpenProcessToken(proc_handle, TOKEN_QUERY | TOKEN_DUPLICATE, &mut raw_token) };
+    if ok == 0 || raw_token.is_null() {
+        return Err(format!("OpenProcessToken failed: Win32 error {}", unsafe {
+            GetLastError()
+        }));
+    }
+    let _tok_guard = HandleGuard(raw_token);
+
+    let sid = lookup_token_sid_string(raw_token)?;
+    let is_admin = sid.eq_ignore_ascii_case("S-1-5-18") || token_is_elevated_admin(raw_token);
+    Ok(crate::box_store::CallerIdentity {
+        pid: caller_pid,
+        sid,
+        is_admin,
+    })
+}
+
+fn open_caller_token_and_identity(caller_pid: u32) -> Result<(HANDLE, String, String), String> {
     // SAFETY: Opens caller process with query-limited access to duplicate its token.
     let proc_handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, caller_pid) };
     if proc_handle.is_null() {
@@ -352,7 +392,87 @@ fn open_caller_token_and_user(caller_pid: u32) -> Result<(HANDLE, String), Strin
     }
 
     let username = lookup_token_username(raw_token)?;
-    Ok((raw_token, username))
+    let owner_sid = lookup_token_sid_string(raw_token)?;
+    Ok((raw_token, username, owner_sid))
+}
+
+fn lookup_token_sid_string(token: HANDLE) -> Result<String, String> {
+    let mut needed: u32 = 0;
+    // SAFETY: Size query for `TokenUser`.
+    unsafe { GetTokenInformation(token, TokenUser, null_mut(), 0, &mut needed) };
+    if needed == 0 {
+        return Err("GetTokenInformation(TokenUser) returned zero length".to_string());
+    }
+    let mut buf = vec![0u8; needed as usize];
+    // SAFETY: Buffer allocated to exact `needed` size.
+    if unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            buf.as_mut_ptr().cast(),
+            needed,
+            &mut needed,
+        )
+    } == 0
+    {
+        return Err(format!(
+            "GetTokenInformation(TokenUser) failed: Win32 error {}",
+            unsafe { GetLastError() }
+        ));
+    }
+    // SAFETY: `buf` holds a valid `TOKEN_USER` structure.
+    let sid = unsafe { (*buf.as_ptr().cast::<TOKEN_USER>()).User.Sid };
+    let mut wide_ptr: *mut u16 = null_mut();
+    // SAFETY: Converts valid SID to heap UTF-16 string freed via `LocalFree`.
+    if unsafe { ConvertSidToStringSidW(sid, &mut wide_ptr) } == 0 || wide_ptr.is_null() {
+        return Err(format!(
+            "ConvertSidToStringSidW failed: Win32 error {}",
+            unsafe { GetLastError() }
+        ));
+    }
+    let _guard = LocalMemGuard(wide_ptr.cast());
+    let mut len = 0usize;
+    // SAFETY: `wide_ptr` is NUL-terminated UTF-16 from `ConvertSidToStringSidW`.
+    while unsafe { *wide_ptr.add(len) } != 0 {
+        len += 1;
+    }
+    // SAFETY: Slice covers exact UTF-16 code units prior to NUL.
+    let slice = unsafe { core::slice::from_raw_parts(wide_ptr, len) };
+    Ok(String::from_utf16_lossy(slice))
+}
+
+fn token_is_elevated_admin(token: HANDLE) -> bool {
+    let mut imp_token: HANDLE = null_mut();
+    // SAFETY: `CheckTokenMembership` requires an impersonation token.
+    if unsafe {
+        DuplicateTokenEx(
+            token,
+            TOKEN_QUERY | TOKEN_IMPERSONATE,
+            null(),
+            SecurityImpersonation,
+            TokenImpersonation,
+            &mut imp_token,
+        )
+    } == 0
+        || imp_token.is_null()
+    {
+        return false;
+    }
+    let _imp_guard = HandleGuard(imp_token);
+
+    let admin_str = to_wide_nul("S-1-5-32-544");
+    let mut admin_sid: *mut c_void = null_mut();
+    // SAFETY: Valid SDDL SID string for `BUILTIN\Administrators`.
+    if unsafe { ConvertStringSidToSidW(admin_str.as_ptr(), &mut admin_sid) } == 0
+        || admin_sid.is_null()
+    {
+        return false;
+    }
+    let _sid_guard = LocalMemGuard(admin_sid);
+
+    let mut is_member = 0i32;
+    // SAFETY: Checks enabled `BUILTIN\Administrators` membership (false for UAC-filtered non-elevated tokens).
+    unsafe { CheckTokenMembership(imp_token, admin_sid, &mut is_member) != 0 && is_member != 0 }
 }
 
 fn lookup_token_username(token: HANDLE) -> Result<String, String> {
@@ -747,22 +867,84 @@ fn build_command_line(exe_path: &str, args: &[String]) -> Vec<u16> {
     to_wide_nul(&cmd)
 }
 
-fn prepare_box_delta_dirs(box_id_hex: &str) -> Result<(), String> {
-    // Parent `C:\HoltBoxes` allows traverse for everyone (`RX`); per-box root and
-    // `FS` carry inheritable Low-IL writable DACL/SACL so reparsed CoW opens succeed
-    // under Low-IL tokens while `holt.sys` blocks cross-box access in Ring 0.
+fn prepare_box_delta_dirs(box_id_hex: &str, owner_sid: &str) -> Result<(), String> {
+    // Parent `C:\HoltBoxes` allows traverse for authenticated users (`RX`); per-box
+    // directories are scoped strictly to `SYSTEM`, `Administrators`, and `owner_sid`
+    // so other local users cannot inspect or mutate another user's sandbox state.
     create_dir_with_sddl(
         r"C:\HoltBoxes",
-        "D:(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)(A;;GRGX;;;WD)",
+        "D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)(A;;GRGX;;;AU)",
     )?;
     let box_dir = format!(r"C:\HoltBoxes\{box_id_hex}");
-    let low_rw_sddl = "D:(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)(A;OICI;GA;;;WD)S:(ML;OICI;NW;;;LW)";
-    let ro_portal_sddl = "D:(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)(A;OICI;GRGX;;;WD)";
-    create_dir_with_sddl(&box_dir, low_rw_sddl)?;
-    create_dir_with_sddl(&format!(r"{box_dir}\FS"), low_rw_sddl)?;
-    create_dir_with_sddl(&format!(r"{box_dir}\Portal"), ro_portal_sddl)?;
-    create_dir_with_sddl(&format!(r"{box_dir}\Portal\In"), ro_portal_sddl)?;
-    create_dir_with_sddl(&format!(r"{box_dir}\Portal\Out"), low_rw_sddl)?;
+    let owner_low_rw_sddl =
+        format!("D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)(A;OICI;GA;;;{owner_sid})S:(ML;OICI;NW;;;LW)");
+    let owner_ro_sddl = format!("D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)(A;OICI;GRGX;;;{owner_sid})");
+    create_dir_with_sddl(&box_dir, &owner_ro_sddl)?;
+    create_dir_with_sddl(&format!(r"{box_dir}\FS"), &owner_low_rw_sddl)?;
+    create_dir_with_sddl(&format!(r"{box_dir}\Portal"), &owner_ro_sddl)?;
+    create_dir_with_sddl(&format!(r"{box_dir}\Portal\In"), &owner_ro_sddl)?;
+    create_dir_with_sddl(&format!(r"{box_dir}\Portal\Out"), &owner_low_rw_sddl)?;
+    write_locked_owner_sid(&box_dir, owner_sid)?;
+    Ok(())
+}
+
+/// Writes `owner.sid` protected by a `SYSTEM`/`Administrators`-only DACL so neither
+/// the sandbox nor another unprivileged user can spoof box ownership.
+fn write_locked_owner_sid(box_dir: &str, owner_sid: &str) -> Result<(), String> {
+    let path = format!(r"{box_dir}\{}", crate::box_store::OWNER_SID_FILE);
+    std::fs::write(&path, owner_sid).map_err(|e| format!("failed writing {path}: {e}"))?;
+
+    let sddl = to_wide_nul("D:P(A;;GA;;;SY)(A;;GA;;;BA)");
+    let mut sd: *mut c_void = null_mut();
+    // SAFETY: Converts static SDDL string into a security descriptor freed by `LocalMemGuard`.
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            null_mut(),
+        )
+    } == 0
+        || sd.is_null()
+    {
+        return Err(format!(
+            "ConvertStringSecurityDescriptorToSecurityDescriptorW({path}) failed: Win32 error {}",
+            unsafe { GetLastError() }
+        ));
+    }
+    let _sd_guard = LocalMemGuard(sd);
+
+    let mut dacl_present = 0i32;
+    let mut dacl_defaulted = 0i32;
+    let mut dacl = null_mut();
+    // SAFETY: Extracts DACL pointer owned by `sd`.
+    if unsafe { GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl, &mut dacl_defaulted) }
+        == 0
+        || dacl_present == 0
+    {
+        return Err(format!(
+            "GetSecurityDescriptorDacl({path}) failed: Win32 error {}",
+            unsafe { GetLastError() }
+        ));
+    }
+    let mut path_w = to_wide_nul(&path);
+    // SAFETY: Applies protected SYSTEM/Admin-only DACL on `owner.sid`.
+    let rc = unsafe {
+        SetNamedSecurityInfoW(
+            path_w.as_mut_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            dacl,
+            null_mut(),
+        )
+    };
+    if rc != 0 {
+        return Err(format!(
+            "SetNamedSecurityInfoW({path}) failed: Win32 error {rc}"
+        ));
+    }
     Ok(())
 }
 

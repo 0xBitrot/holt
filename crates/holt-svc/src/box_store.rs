@@ -8,12 +8,50 @@ use std::path::Path;
 use crate::rpc::{DiffFsEntry, DiffRegEntry, StoredBoxSummary, parse_box_id};
 
 pub const HOLT_BOXES_ROOT: &str = r"C:\HoltBoxes";
+pub const OWNER_SID_FILE: &str = "owner.sid";
 
-/// Enumerates all persisted box directories under `boxes_root` along with file
-/// counts, total Delta bytes, and registry hive presence.
+/// Verified identity of a `\\.\pipe\holt-broker` RPC client.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallerIdentity {
+    pub pid: u32,
+    pub sid: String,
+    pub is_admin: bool,
+}
+
+impl CallerIdentity {
+    /// Returns `Ok(())` iff the caller owns the box or holds elevated admin/SYSTEM rights.
+    /// Fails closed when `owner_sid` is absent for non-admin callers.
+    pub fn authorize_box(&self, box_id_hex: &str, owner_sid: Option<&str>) -> Result<(), String> {
+        if self.is_admin {
+            return Ok(());
+        }
+        match owner_sid {
+            Some(owner) if owner.eq_ignore_ascii_case(&self.sid) => Ok(()),
+            _ => Err(format!(
+                "access denied: box '{box_id_hex}' does not belong to the calling user"
+            )),
+        }
+    }
+}
+
+/// Reads the persisted owner SID from `<boxes_root>/<box_id>/owner.sid`, if present.
+pub fn read_box_owner_in(boxes_root: &Path, box_id_hex: &str) -> Option<String> {
+    let parsed = parse_box_id(box_id_hex).ok()?;
+    let canonical = crate::rpc::format_box_id(&parsed);
+    let raw = fs::read_to_string(boxes_root.join(canonical).join(OWNER_SID_FILE)).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// Enumerates persisted box directories under `boxes_root` visible to `caller`.
 pub fn list_stored_boxes_in(
     boxes_root: &Path,
     active_ids: &BTreeSet<String>,
+    caller: &CallerIdentity,
 ) -> Result<Vec<StoredBoxSummary>, String> {
     let mut out = Vec::new();
     let entries = match fs::read_dir(boxes_root) {
@@ -29,6 +67,10 @@ pub fn list_stored_boxes_in(
         }
         let box_dir = entry.path();
         if !box_dir.is_dir() {
+            continue;
+        }
+        let owner = read_box_owner_in(boxes_root, &name);
+        if caller.authorize_box(&name, owner.as_deref()).is_err() {
             continue;
         }
         let fs_dir = box_dir.join("FS");
@@ -176,14 +218,42 @@ mod tests {
         fs::write(&fpath, b"volume=80").unwrap();
         fs::create_dir_all(root.join(id).join("reg")).unwrap();
         fs::write(root.join(id).join("reg").join("overlay.hiv"), b"hive").unwrap();
+        fs::write(root.join(id).join(OWNER_SID_FILE), "S-1-5-21-100-1001").unwrap();
+
+        let user_a = CallerIdentity {
+            pid: 100,
+            sid: "S-1-5-21-100-1001".to_string(),
+            is_admin: false,
+        };
+        let user_b = CallerIdentity {
+            pid: 200,
+            sid: "S-1-5-21-100-1002".to_string(),
+            is_admin: false,
+        };
+        let admin = CallerIdentity {
+            pid: 300,
+            sid: "S-1-5-21-100-500".to_string(),
+            is_admin: true,
+        };
 
         let active = BTreeSet::new();
-        let listed = list_stored_boxes_in(&root, &active).unwrap();
+        let listed = list_stored_boxes_in(&root, &active, &user_a).unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].box_id_hex, id);
         assert_eq!(listed[0].fs_file_count, 1);
         assert_eq!(listed[0].fs_total_bytes, 9);
         assert!(listed[0].has_reg_hive);
+
+        assert!(
+            list_stored_boxes_in(&root, &active, &user_b)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(user_b.authorize_box(id, Some(&user_a.sid)).is_err());
+        assert!(user_b.authorize_box(id, None).is_err());
+        assert!(user_a.authorize_box(id, Some(&user_a.sid)).is_ok());
+        assert!(admin.authorize_box(id, Some(&user_a.sid)).is_ok());
+        assert!(admin.authorize_box(id, None).is_ok());
 
         let diff = collect_box_fs_diff(&root.join(id));
         assert_eq!(diff.len(), 1);

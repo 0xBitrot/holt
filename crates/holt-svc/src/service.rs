@@ -12,13 +12,14 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_PIPE_CONNECTED, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
 };
 use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
-use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+use windows_sys::Win32::Security::{RevertToSelf, SECURITY_ATTRIBUTES};
 use windows_sys::Win32::Storage::FileSystem::{
     FlushFileBuffers, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
 };
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
-    PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    ImpersonateNamedPipeClient, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES,
+    PIPE_WAIT,
 };
 use windows_sys::Win32::System::Services::{
     RegisterServiceCtrlHandlerW, SERVICE_ACCEPT_STOP, SERVICE_CONTROL_STOP, SERVICE_RUNNING,
@@ -27,8 +28,9 @@ use windows_sys::Win32::System::Services::{
     StartServiceCtrlDispatcherW,
 };
 
+use crate::box_store::{CallerIdentity, HOLT_BOXES_ROOT, read_box_owner_in};
 use crate::driver::{DriverPort, to_wide_nul};
-use crate::launcher::{ActiveBox, launch_sandboxed};
+use crate::launcher::{ActiveBox, launch_sandboxed, resolve_caller_identity};
 use crate::rpc::{
     BROKER_PIPE_NAME, BoxStats, BoxSummary, BrokerRequest, BrokerResponse, format_box_id,
     parse_box_id, read_frame, write_frame,
@@ -247,6 +249,28 @@ fn serve_pipe_loop(state: Arc<BrokerState>) -> Result<(), String> {
     }
 }
 
+struct PipeImpersonationGuard;
+
+impl PipeImpersonationGuard {
+    fn begin(pipe: HANDLE) -> Result<Self, String> {
+        // SAFETY: Impersonates the connected named-pipe client on the current worker thread.
+        if unsafe { ImpersonateNamedPipeClient(pipe) } == 0 {
+            return Err(format!(
+                "ImpersonateNamedPipeClient failed: Win32 error {}",
+                unsafe { GetLastError() }
+            ));
+        }
+        Ok(Self)
+    }
+}
+
+impl Drop for PipeImpersonationGuard {
+    fn drop(&mut self) {
+        // SAFETY: Restores worker thread token to `LocalSystem`.
+        unsafe { RevertToSelf() };
+    }
+}
+
 fn handle_client(state: Arc<BrokerState>, pipe: HANDLE) {
     let mut caller_pid: u32 = 0;
     // SAFETY: Queries client PID of the connected named pipe instance.
@@ -258,10 +282,15 @@ fn handle_client(state: Arc<BrokerState>, pipe: HANDLE) {
             message: "failed to verify caller PID".to_string(),
         }
     } else {
-        match read_frame::<_, BrokerRequest>(&mut stream) {
-            Ok(req) => dispatch_request(&state, caller_pid, req),
+        match resolve_caller_identity(caller_pid) {
             Err(e) => BrokerResponse::Error {
-                message: format!("invalid RPC request: {e}"),
+                message: format!("failed to verify caller identity: {e}"),
+            },
+            Ok(caller) => match read_frame::<_, BrokerRequest>(&mut stream) {
+                Ok(req) => dispatch_request(&state, pipe, &caller, req),
+                Err(e) => BrokerResponse::Error {
+                    message: format!("invalid RPC request: {e}"),
+                },
             },
         }
     };
@@ -275,7 +304,30 @@ fn handle_client(state: Arc<BrokerState>, pipe: HANDLE) {
     }
 }
 
-fn dispatch_request(state: &BrokerState, caller_pid: u32, req: BrokerRequest) -> BrokerResponse {
+fn authorize_box_request(
+    state: &BrokerState,
+    caller: &CallerIdentity,
+    box_id_hex: &str,
+) -> Result<([u8; 16], String, bool), String> {
+    let id = parse_box_id(box_id_hex)?;
+    let canonical = format_box_id(&id);
+    let active_owner = state
+        .boxes
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&id).map(|b| b.owner_sid.clone()));
+    let is_active = active_owner.is_some();
+    let owner = active_owner.or_else(|| read_box_owner_in(Path::new(HOLT_BOXES_ROOT), &canonical));
+    caller.authorize_box(&canonical, owner.as_deref())?;
+    Ok((id, canonical, is_active))
+}
+
+fn dispatch_request(
+    state: &BrokerState,
+    pipe: HANDLE,
+    caller: &CallerIdentity,
+    req: BrokerRequest,
+) -> BrokerResponse {
     match req {
         BrokerRequest::Ping => match state.driver.ping() {
             Ok(abi_version) => BrokerResponse::Pong { abi_version },
@@ -289,7 +341,7 @@ fn dispatch_request(state: &BrokerState, caller_pid: u32, req: BrokerRequest) ->
             wait,
         } => match launch_sandboxed(
             &state.driver,
-            caller_pid,
+            caller.pid,
             &profile_toml,
             &exe_path,
             &args,
@@ -317,47 +369,60 @@ fn dispatch_request(state: &BrokerState, caller_pid: u32, req: BrokerRequest) ->
             source_path,
             args,
             use_shim,
-        } => match crate::installer::win::install_application(
-            &state.driver,
-            caller_pid,
-            &name,
-            &source_path,
-            &args,
-            use_shim,
-        ) {
-            Ok(out) => BrokerResponse::Installed {
-                name: out.name,
-                method: out.method,
-                install_dir: out.install_dir,
-                profile_path: out.profile_path,
-                box_id_hex: out.box_id_hex,
-                exit_code: out.exit_code,
-                files_installed: out.files_installed,
-            },
-            Err(message) => BrokerResponse::Error { message },
-        },
-        BrokerRequest::Stats { box_id_hex } => match parse_box_id(&box_id_hex) {
-            Ok(id) => match state.driver.query_stats(id) {
-                Ok(s) => BrokerResponse::Stats {
-                    stats: BoxStats {
-                        active_processes: s.active_processes,
-                        denied_opens: s.denied_opens,
-                        cow_promotions: s.cow_promotions,
-                        tombstone_count: s.tombstone_count,
-                        blocked_hid_opens: s.blocked_hid_opens,
-                        blocked_net_flows: s.blocked_net_flows,
-                    },
+        } => {
+            if !caller.is_admin {
+                return BrokerResponse::Error {
+                    message: "access denied: machine-wide `holt install` requires an elevated administrator"
+                        .to_string(),
+                };
+            }
+            match crate::installer::win::install_application(
+                &state.driver,
+                caller.pid,
+                &name,
+                &source_path,
+                &args,
+                use_shim,
+            ) {
+                Ok(out) => BrokerResponse::Installed {
+                    name: out.name,
+                    method: out.method,
+                    install_dir: out.install_dir,
+                    profile_path: out.profile_path,
+                    box_id_hex: out.box_id_hex,
+                    exit_code: out.exit_code,
+                    files_installed: out.files_installed,
                 },
                 Err(message) => BrokerResponse::Error { message },
-            },
-            Err(message) => BrokerResponse::Error { message },
-        },
+            }
+        }
+        BrokerRequest::Stats { box_id_hex } => {
+            match authorize_box_request(state, caller, &box_id_hex) {
+                Ok((id, _, _)) => match state.driver.query_stats(id) {
+                    Ok(s) => BrokerResponse::Stats {
+                        stats: BoxStats {
+                            active_processes: s.active_processes,
+                            denied_opens: s.denied_opens,
+                            cow_promotions: s.cow_promotions,
+                            tombstone_count: s.tombstone_count,
+                            blocked_hid_opens: s.blocked_hid_opens,
+                            blocked_net_flows: s.blocked_net_flows,
+                        },
+                    },
+                    Err(message) => BrokerResponse::Error { message },
+                },
+                Err(message) => BrokerResponse::Error { message },
+            }
+        }
         BrokerRequest::List => {
             let boxes = state
                 .boxes
                 .lock()
                 .map(|m| {
                     m.values()
+                        .filter(|b| {
+                            caller.is_admin || b.owner_sid.eq_ignore_ascii_case(&caller.sid)
+                        })
                         .map(|b| BoxSummary {
                             box_id_hex: format_box_id(&b.box_id),
                             name: b.name.clone(),
@@ -375,74 +440,146 @@ fn dispatch_request(state: &BrokerState, caller_pid: u32, req: BrokerRequest) ->
                 .map(|m| m.keys().map(format_box_id).collect())
                 .unwrap_or_default();
             match crate::box_store::list_stored_boxes_in(
-                Path::new(crate::box_store::HOLT_BOXES_ROOT),
+                Path::new(HOLT_BOXES_ROOT),
                 &active_ids,
+                caller,
             ) {
                 Ok(boxes) => BrokerResponse::StoredBoxes { boxes },
                 Err(message) => BrokerResponse::Error { message },
             }
         }
         BrokerRequest::Diff { box_id_hex } => {
-            let is_active = parse_box_id(&box_id_hex)
-                .ok()
-                .and_then(|id| state.boxes.lock().ok().map(|m| m.contains_key(&id)))
-                .unwrap_or(false);
-            match crate::box_store::diff_box(&box_id_hex, is_active) {
-                Ok((canonical, fs_entries, reg_entries)) => BrokerResponse::Diff {
-                    box_id_hex: canonical,
-                    fs_entries,
-                    reg_entries,
-                },
+            match authorize_box_request(state, caller, &box_id_hex) {
+                Ok((_, canonical, is_active)) => {
+                    match crate::box_store::diff_box(&canonical, is_active) {
+                        Ok((canonical, fs_entries, reg_entries)) => BrokerResponse::Diff {
+                            box_id_hex: canonical,
+                            fs_entries,
+                            reg_entries,
+                        },
+                        Err(message) => BrokerResponse::Error { message },
+                    }
+                }
                 Err(message) => BrokerResponse::Error { message },
             }
         }
         BrokerRequest::Wipe { box_id_hex } => {
-            let is_active = parse_box_id(&box_id_hex)
-                .ok()
-                .and_then(|id| state.boxes.lock().ok().map(|m| m.contains_key(&id)))
-                .unwrap_or(false);
-            match crate::box_store::wipe_box_in(
-                Path::new(crate::box_store::HOLT_BOXES_ROOT),
-                &box_id_hex,
-                is_active,
-            ) {
-                Ok(()) => BrokerResponse::Ok,
+            match authorize_box_request(state, caller, &box_id_hex) {
+                Ok((_, canonical, is_active)) => {
+                    match crate::box_store::wipe_box_in(
+                        Path::new(HOLT_BOXES_ROOT),
+                        &canonical,
+                        is_active,
+                    ) {
+                        Ok(()) => BrokerResponse::Ok,
+                        Err(message) => BrokerResponse::Error { message },
+                    }
+                }
                 Err(message) => BrokerResponse::Error { message },
             }
         }
-        BrokerRequest::Kill { box_id_hex } => match parse_box_id(&box_id_hex) {
-            Ok(id) => {
-                let removed = state.boxes.lock().ok().and_then(|mut m| m.remove(&id));
-                drop(removed);
-                let _ = state.driver.unregister_box(id);
-                BrokerResponse::Ok
+        BrokerRequest::Kill { box_id_hex } => {
+            match authorize_box_request(state, caller, &box_id_hex) {
+                Ok((id, _, _)) => {
+                    let removed = state.boxes.lock().ok().and_then(|mut m| m.remove(&id));
+                    drop(removed);
+                    let _ = state.driver.unregister_box(id);
+                    BrokerResponse::Ok
+                }
+                Err(message) => BrokerResponse::Error { message },
             }
-            Err(message) => BrokerResponse::Error { message },
-        },
+        }
         BrokerRequest::PortalImportFile {
             box_id_hex,
             host_src_path,
             dest_name,
-        } => match crate::portal::import_file(&box_id_hex, &host_src_path, dest_name.as_deref()) {
-            Ok((path, bytes)) => BrokerResponse::PortalTransferred { path, bytes },
-            Err(message) => BrokerResponse::Error { message },
-        },
+        } => {
+            let (_, canonical, _) = match authorize_box_request(state, caller, &box_id_hex) {
+                Ok(v) => v,
+                Err(message) => return BrokerResponse::Error { message },
+            };
+            let raw_name = match dest_name {
+                Some(n) => n,
+                None => match Path::new(&host_src_path)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                {
+                    Some(n) => n.to_string(),
+                    None => {
+                        return BrokerResponse::Error {
+                            message: "host source path has no valid UTF-8 filename".to_string(),
+                        };
+                    }
+                },
+            };
+            // Open host source file while impersonating the caller so `LocalSystem`
+            // cannot be abused to read files the caller lacks permission to access.
+            let opened = {
+                let _imp = match PipeImpersonationGuard::begin(pipe) {
+                    Ok(g) => g,
+                    Err(message) => return BrokerResponse::Error { message },
+                };
+                std::fs::File::open(&host_src_path)
+                    .map_err(|e| format!("failed opening host file '{host_src_path}': {e}"))
+            };
+            let src_file = match opened {
+                Ok(f) => f,
+                Err(message) => return BrokerResponse::Error { message },
+            };
+            match crate::portal::import_from_opened_file(&canonical, src_file, &raw_name) {
+                Ok((path, bytes)) => BrokerResponse::PortalTransferred { path, bytes },
+                Err(message) => BrokerResponse::Error { message },
+            }
+        }
         BrokerRequest::PortalExportFile {
             box_id_hex,
             src_name,
             host_dst_path,
-        } => match crate::portal::export_file(&box_id_hex, &src_name, &host_dst_path) {
-            Ok(bytes) => BrokerResponse::PortalTransferred {
-                path: host_dst_path,
-                bytes,
-            },
-            Err(message) => BrokerResponse::Error { message },
-        },
+        } => {
+            let (_, canonical, _) = match authorize_box_request(state, caller, &box_id_hex) {
+                Ok(v) => v,
+                Err(message) => return BrokerResponse::Error { message },
+            };
+            // Create host destination file while impersonating the caller so `LocalSystem`
+            // cannot be abused to overwrite files outside the caller's permissions.
+            let created = {
+                let _imp = match PipeImpersonationGuard::begin(pipe) {
+                    Ok(g) => g,
+                    Err(message) => return BrokerResponse::Error { message },
+                };
+                if let Some(parent) = Path::new(&host_dst_path).parent()
+                    && !parent.as_os_str().is_empty()
+                    && let Err(e) = std::fs::create_dir_all(parent)
+                {
+                    Err(format!(
+                        "failed creating destination dir '{}': {e}",
+                        parent.display()
+                    ))
+                } else {
+                    std::fs::File::create(&host_dst_path)
+                        .map_err(|e| format!("failed creating host file '{host_dst_path}': {e}"))
+                }
+            };
+            let dst_file = match created {
+                Ok(f) => f,
+                Err(message) => return BrokerResponse::Error { message },
+            };
+            match crate::portal::export_to_opened_file(&canonical, &src_name, dst_file) {
+                Ok(bytes) => BrokerResponse::PortalTransferred {
+                    path: host_dst_path,
+                    bytes,
+                },
+                Err(message) => BrokerResponse::Error { message },
+            }
+        }
         BrokerRequest::PortalPasteText { box_id_hex, text } => {
-            match crate::portal::paste_clipboard(&box_id_hex, &text) {
-                Ok((path, bytes)) => BrokerResponse::PortalTransferred {
-                    path,
-                    bytes: bytes as u64,
+            match authorize_box_request(state, caller, &box_id_hex) {
+                Ok((_, canonical, _)) => match crate::portal::paste_clipboard(&canonical, &text) {
+                    Ok((path, bytes)) => BrokerResponse::PortalTransferred {
+                        path,
+                        bytes: bytes as u64,
+                    },
+                    Err(message) => BrokerResponse::Error { message },
                 },
                 Err(message) => BrokerResponse::Error { message },
             }

@@ -74,13 +74,14 @@ impl Drop for IsolatedDesktop {
     }
 }
 
-/// Entrypoint for `holt-svc.exe --desktop-host <desk> <ready_event> <stop_event>`.
+/// Entrypoint for `holt-svc.exe --desktop-host <desk> <owner_sid> <ready_event> <stop_event>`.
 pub fn run_desktop_host(
     desk_name: &str,
+    owner_sid: &str,
     ready_event_name: &str,
     stop_event_name: &str,
 ) -> Result<(), String> {
-    let hdesk = create_desktop_in_current_session(desk_name)?;
+    let hdesk = create_desktop_in_current_session(desk_name, owner_sid)?;
 
     let ready_w = to_wide_nul(ready_event_name);
     let stop_w = to_wide_nul(stop_event_name);
@@ -107,9 +108,11 @@ pub fn run_desktop_host(
     Ok(())
 }
 
-/// Creates a dedicated desktop `HoltDesk_<prefix>` inside `target_session`'s `WinSta0`.
+/// Creates a dedicated desktop `HoltDesk_<prefix>` inside `target_session`'s `WinSta0`
+/// scoped to `owner_sid`.
 pub fn create_isolated_desktop(
     box_id_hex: &str,
+    owner_sid: &str,
     target_session: u32,
 ) -> Result<IsolatedDesktop, String> {
     let prefix = &box_id_hex[..12.min(box_id_hex.len())];
@@ -118,7 +121,7 @@ pub fn create_isolated_desktop(
 
     let my_session = current_process_session_id()?;
     if my_session == target_session {
-        let hdesk = create_desktop_in_current_session(&desk_name)?;
+        let hdesk = create_desktop_in_current_session(&desk_name, owner_sid)?;
         return Ok(IsolatedDesktop {
             desktop_spec,
             local_handle: hdesk,
@@ -149,17 +152,22 @@ pub fn create_isolated_desktop(
         return Err(format!("CreateEventW(stop) failed: Win32 error {err}"));
     }
 
-    let holder_proc =
-        match spawn_session_desktop_holder(target_session, &desk_name, &ready_name, &stop_name) {
-            Ok(p) => p,
-            Err(e) => {
-                unsafe {
-                    CloseHandle(ready_ev);
-                    CloseHandle(stop_ev);
-                }
-                return Err(e);
+    let holder_proc = match spawn_session_desktop_holder(
+        target_session,
+        &desk_name,
+        owner_sid,
+        &ready_name,
+        &stop_name,
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            unsafe {
+                CloseHandle(ready_ev);
+                CloseHandle(stop_ev);
             }
-        };
+            return Err(e);
+        }
+    };
 
     let handles = [ready_ev, holder_proc];
     // SAFETY: Waits for either desktop readiness or premature holder exit (5s timeout).
@@ -186,7 +194,7 @@ pub fn create_isolated_desktop(
     })
 }
 
-fn create_desktop_in_current_session(desk_name: &str) -> Result<HDESK, String> {
+fn create_desktop_in_current_session(desk_name: &str, owner_sid: &str) -> Result<HDESK, String> {
     let winsta0 = to_wide_nul("WinSta0");
     // SAFETY: Queries current process WindowStation so we can restore it after creation.
     let prev_winsta = unsafe { GetProcessWindowStation() };
@@ -199,7 +207,9 @@ fn create_desktop_in_current_session(desk_name: &str) -> Result<HDESK, String> {
         false
     };
 
-    let sddl = to_wide_nul("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;WD)S:(ML;;NW;;;LW)");
+    let sddl = to_wide_nul(&format!(
+        "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{owner_sid})S:(ML;;NW;;;LW)"
+    ));
     let mut sd: *mut c_void = null_mut();
     // SAFETY: Converts static SDDL string into a security descriptor freed via `LocalFree`.
     let sd_ok = unsafe {
@@ -254,6 +264,7 @@ fn create_desktop_in_current_session(desk_name: &str) -> Result<HDESK, String> {
 fn spawn_session_desktop_holder(
     target_session: u32,
     desk_name: &str,
+    owner_sid: &str,
     ready_name: &str,
     stop_name: &str,
 ) -> Result<HANDLE, String> {
@@ -308,7 +319,7 @@ fn spawn_session_desktop_holder(
 
     let app_w = to_wide_nul(&exe_str);
     let mut cmd_w = to_wide_nul(&format!(
-        "\"{exe_str}\" --desktop-host \"{desk_name}\" \"{ready_name}\" \"{stop_name}\""
+        "\"{exe_str}\" --desktop-host \"{desk_name}\" \"{owner_sid}\" \"{ready_name}\" \"{stop_name}\""
     ));
     let mut si: STARTUPINFOW = unsafe { zeroed() };
     si.cb = size_of::<STARTUPINFOW>() as u32;

@@ -29,8 +29,8 @@ const WRITE_OWNER_RIGHT: u32 = 0x0008_0000;
 
 /// Creates (if needed) `C:\HoltBoxes\<box_id>\reg\overlay.hiv`, mounts it at
 /// `HKLM\HOLTBOX_<BOX_ID_UPPER>`, and applies an inheritable Low-IL writable
-/// security descriptor so sandboxed processes can operate inside it.
-pub fn mount_box_hive(box_id_hex: &str) -> Result<(), String> {
+/// security descriptor scoped to `owner_sid`.
+pub fn mount_box_hive(box_id_hex: &str, owner_sid: &str) -> Result<(), String> {
     enable_privilege("SeBackupPrivilege")?;
     enable_privilege("SeRestorePrivilege")?;
 
@@ -66,7 +66,7 @@ pub fn mount_box_hive(box_id_hex: &str) -> Result<(), String> {
         ));
     }
 
-    if let Err(e) = apply_low_il_hive_acl(&subkey_name) {
+    if let Err(e) = apply_low_il_hive_acl(&subkey_name, owner_sid) {
         let _ = unmount_box_hive(box_id_hex);
         return Err(e);
     }
@@ -228,7 +228,7 @@ fn walk_reg_key(hkey: HKEY, prefix: &str, out: &mut Vec<crate::rpc::DiffRegEntry
     }
 }
 
-fn apply_low_il_hive_acl(subkey_name: &str) -> Result<(), String> {
+fn apply_low_il_hive_acl(subkey_name: &str, owner_sid: &str) -> Result<(), String> {
     let subkey_wide = to_wide_nul(subkey_name);
     let mut hkey: HKEY = null_mut();
     // SAFETY: Opens mounted per-box hive root to set DACL + Low Mandatory Label.
@@ -247,7 +247,9 @@ fn apply_low_il_hive_acl(subkey_name: &str) -> Result<(), String> {
         ));
     }
 
-    let sddl = to_wide_nul("D:(A;CI;KA;;;SY)(A;CI;KA;;;BA)(A;CI;KA;;;WD)S:(ML;CI;NW;;;LW)");
+    let sddl = to_wide_nul(&format!(
+        "D:P(A;CI;KA;;;SY)(A;CI;KA;;;BA)(A;CI;KA;;;{owner_sid})S:(ML;CI;NW;;;LW)"
+    ));
     let mut sd: *mut c_void = null_mut();
     // SAFETY: Valid SDDL string; freed with `LocalFree`.
     let ok = unsafe {
