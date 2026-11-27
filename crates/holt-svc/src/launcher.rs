@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
+use std::path::Path;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -24,6 +25,7 @@ use windows_sys::Win32::Security::{
     TokenPrimary, TokenSessionId, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{CreateDirectoryW, QueryDosDeviceW};
+use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOB_OBJECT_UILIMIT_DISPLAYSETTINGS, JOB_OBJECT_UILIMIT_EXITWINDOWS,
@@ -32,12 +34,14 @@ use windows_sys::Win32::System::JobObjects::{
     JOBOBJECT_BASIC_UI_RESTRICTIONS, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
     JobObjectBasicUIRestrictions, JobObjectExtendedLimitInformation, SetInformationJobObject,
 };
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAllocEx};
 use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_SUSPENDED, CreateProcessAsUserW, DeleteProcThreadAttributeList,
     EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, GetProcessTimes, INFINITE,
     InitializeProcThreadAttributeList, OpenProcess, OpenProcessToken, PROCESS_INFORMATION,
-    PROCESS_QUERY_LIMITED_INFORMATION, ResumeThread, STARTUPINFOEXW, TerminateProcess,
-    UpdateProcThreadAttribute, WaitForSingleObject,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueueUserAPC, ResumeThread, STARTUPINFOEXW,
+    TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
 #[link(name = "kernel32")]
@@ -96,7 +100,8 @@ pub struct LaunchOutcome {
     pub stats: Option<BoxStats>,
 }
 
-/// Launches `exe_path` inside a newly registered Ring 0 sandbox on behalf of `caller_pid`.
+/// Launches `exe_path` inside a newly registered Ring 0 sandbox on behalf of `caller_pid`
+/// with zero user-mode DLL injection.
 pub fn launch_sandboxed(
     driver: &DriverPort,
     caller_pid: u32,
@@ -105,6 +110,32 @@ pub fn launch_sandboxed(
     args: &[String],
     cwd: Option<&str>,
     wait: bool,
+) -> Result<LaunchOutcome, String> {
+    launch_sandboxed_with_shim(
+        driver,
+        caller_pid,
+        profile_toml,
+        exe_path,
+        args,
+        cwd,
+        wait,
+        None,
+    )
+}
+
+/// Launches `exe_path` inside a newly registered Ring 0 sandbox, optionally
+/// queueing the opt-in installer shim DLL on the suspended primary thread
+/// (used exclusively by `holt install --shim`).
+#[allow(clippy::too_many_arguments)]
+pub fn launch_sandboxed_with_shim(
+    driver: &DriverPort,
+    caller_pid: u32,
+    profile_toml: &str,
+    exe_path: &str,
+    args: &[String],
+    cwd: Option<&str>,
+    wait: bool,
+    install_shim_dll: Option<&Path>,
 ) -> Result<LaunchOutcome, String> {
     let profile = Profile::from_toml(profile_toml).map_err(|e| e.to_string())?;
     let (caller_token, username) = open_caller_token_and_user(caller_pid)?;
@@ -186,6 +217,19 @@ pub fn launch_sandboxed(
     // before resuming the sandboxed process.
     let allowed_hid = crate::hid::enumerate_allowed_gamepads();
     let _ = driver.update_hid_allowlist(box_id, &allowed_hid);
+
+    if let Some(shim_path) = install_shim_dll
+        && let Err(e) = queue_install_shim_apc(pi.hProcess, pi.hThread, shim_path)
+    {
+        let _ = driver.unregister_box(box_id);
+        // SAFETY: Fail-closed termination before `ResumeThread` on shim load error.
+        unsafe {
+            TerminateProcess(pi.hProcess, 1);
+            CloseHandle(pi.hProcess);
+            CloseHandle(job);
+        }
+        return Err(e);
+    }
 
     // Resume suspended root process now that Ring 0 policy is active.
     // SAFETY: `pi.hThread` is the primary thread of the newly confined process.
@@ -688,7 +732,7 @@ fn prepare_box_delta_dirs(box_id_hex: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn create_dir_with_sddl(path: &str, sddl: &str) -> Result<(), String> {
+pub(crate) fn create_dir_with_sddl(path: &str, sddl: &str) -> Result<(), String> {
     const ERROR_ALREADY_EXISTS: u32 = 183;
     let sddl_wide = to_wide_nul(sddl);
     let mut sd: *mut c_void = null_mut();
@@ -723,6 +767,73 @@ fn create_dir_with_sddl(path: &str, sddl: &str) -> Result<(), String> {
                 "CreateDirectoryW({path}) failed: Win32 error {err}"
             ));
         }
+    }
+    Ok(())
+}
+
+fn queue_install_shim_apc(
+    process_handle: HANDLE,
+    thread_handle: HANDLE,
+    shim_dll_path: &Path,
+) -> Result<(), String> {
+    let dll_wide = to_wide_nul(&shim_dll_path.to_string_lossy());
+    let byte_len = dll_wide.len() * size_of::<u16>();
+
+    // SAFETY: Allocates RW-only (non-executable) memory in the suspended installer
+    // process to hold the NUL-terminated UTF-16 path to `holt-shim.dll`.
+    let remote = unsafe {
+        VirtualAllocEx(
+            process_handle,
+            null_mut(),
+            byte_len,
+            MEM_COMMIT | MEM_RESERVE,
+            PAGE_READWRITE,
+        )
+    };
+    if remote.is_null() {
+        return Err(format!("VirtualAllocEx failed: Win32 error {}", unsafe {
+            GetLastError()
+        }));
+    }
+
+    let mut written = 0usize;
+    // SAFETY: Writes exact `byte_len` UTF-16 path into the remote RW allocation.
+    let ok = unsafe {
+        WriteProcessMemory(
+            process_handle,
+            remote,
+            dll_wide.as_ptr().cast(),
+            byte_len,
+            &mut written,
+        )
+    };
+    if ok == 0 || written != byte_len {
+        return Err(format!(
+            "WriteProcessMemory failed: Win32 error {}",
+            unsafe { GetLastError() }
+        ));
+    }
+
+    let k32 = to_wide_nul("kernel32.dll");
+    // SAFETY: `kernel32.dll` is mapped at identical base across x64 processes in a boot session.
+    let hmod = unsafe { GetModuleHandleW(k32.as_ptr()) };
+    if hmod.is_null() {
+        return Err("GetModuleHandleW(kernel32.dll) failed".to_string());
+    }
+    // SAFETY: Resolves `LoadLibraryW` entrypoint in `kernel32.dll`.
+    let load_lib = unsafe { GetProcAddress(hmod, c"LoadLibraryW".as_ptr().cast::<u8>()) };
+    let Some(load_lib_fn) = load_lib else {
+        return Err("GetProcAddress(LoadLibraryW) failed".to_string());
+    };
+
+    // SAFETY: `LoadLibraryW` takes one `LPCWSTR` argument, matching `PAPCFUNC(ULONG_PTR)`;
+    // the APC executes inside `LdrInitializeThunk` before the installer entrypoint runs.
+    let apc: unsafe extern "system" fn(usize) = unsafe { core::mem::transmute(load_lib_fn) };
+    let queued = unsafe { QueueUserAPC(Some(apc), thread_handle, remote as usize) };
+    if queued == 0 {
+        return Err(format!("QueueUserAPC failed: Win32 error {}", unsafe {
+            GetLastError()
+        }));
     }
     Ok(())
 }

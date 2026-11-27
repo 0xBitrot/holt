@@ -8,6 +8,7 @@ members = [
     "crates/holt-drv",
     "crates/holt-svc",
     "crates/holt-cli",
+    "crates/holt-shim",
     "crates/holt-torture",
 ]
 exclude = ["fuzz"]

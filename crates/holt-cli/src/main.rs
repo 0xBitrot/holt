@@ -28,7 +28,7 @@ fn send_rpc(_req: &BrokerRequest) -> Result<BrokerResponse, String> {
 
 fn usage() -> ! {
     eprintln!(
-        "Usage:\n  holt ping\n  holt ps\n  holt stats <box-id>\n  holt kill <box-id>\n  holt run --profile <file.toml> [--no-wait] [--cwd <dir>] -- <exe> [args...]"
+        "Usage:\n  holt ping\n  holt ps\n  holt boxes\n  holt stats <box-id>\n  holt diff <box-id>\n  holt wipe <box-id>\n  holt kill <box-id>\n  holt install --name <app> [--shim] <archive.zip|setup.exe|pkg.msi> [-- args...]\n  holt run --profile <file.toml> [--no-wait] [--cwd <dir>] -- <exe> [args...]"
     );
     process::exit(2);
 }
@@ -42,9 +42,22 @@ fn main() {
     let req = match cmd {
         "ping" => BrokerRequest::Ping,
         "ps" => BrokerRequest::List,
+        "boxes" => BrokerRequest::StoredBoxes,
         "stats" => {
             let Some(id) = args.get(1) else { usage() };
             BrokerRequest::Stats {
+                box_id_hex: id.clone(),
+            }
+        }
+        "diff" => {
+            let Some(id) = args.get(1) else { usage() };
+            BrokerRequest::Diff {
+                box_id_hex: id.clone(),
+            }
+        }
+        "wipe" => {
+            let Some(id) = args.get(1) else { usage() };
+            BrokerRequest::Wipe {
                 box_id_hex: id.clone(),
             }
         }
@@ -54,6 +67,7 @@ fn main() {
                 box_id_hex: id.clone(),
             }
         }
+        "install" => parse_install_args(&args[1..]),
         "run" => parse_run_args(&args[1..]),
         _ => usage(),
     };
@@ -85,6 +99,25 @@ fn main() {
                 process::exit(code as i32);
             }
         }
+        Ok(BrokerResponse::Installed {
+            name,
+            method,
+            install_dir,
+            profile_path,
+            box_id_hex,
+            exit_code,
+            files_installed,
+        }) => {
+            println!(
+                "installed={name} method={method} files={files_installed} dir={install_dir} profile={profile_path} exit_code={exit_code}"
+            );
+            if let Some(id) = box_id_hex {
+                println!("box={id}");
+            }
+            if exit_code != 0 {
+                process::exit(exit_code as i32);
+            }
+        }
         Ok(BrokerResponse::Stats { stats }) => {
             println!("{stats:?}");
         }
@@ -97,6 +130,41 @@ fn main() {
                 }
             }
         }
+        Ok(BrokerResponse::StoredBoxes { boxes }) => {
+            if boxes.is_empty() {
+                println!("no stored boxes");
+            } else {
+                for b in boxes {
+                    let state = if b.active { "active" } else { "stopped" };
+                    println!(
+                        "{}  state={}  fs_files={}  fs_bytes={}  reg_hive={}",
+                        b.box_id_hex, state, b.fs_file_count, b.fs_total_bytes, b.has_reg_hive
+                    );
+                }
+            }
+        }
+        Ok(BrokerResponse::Diff {
+            box_id_hex,
+            fs_entries,
+            reg_entries,
+        }) => {
+            println!(
+                "diff box={} fs_files={} reg_keys={}",
+                box_id_hex,
+                fs_entries.len(),
+                reg_entries.len()
+            );
+            for f in fs_entries {
+                println!("FS   {:>10}  {}", f.size_bytes, f.logical_path);
+            }
+            for r in reg_entries {
+                if r.values.is_empty() {
+                    println!("REG  {}", r.key_path);
+                } else {
+                    println!("REG  {}  [{}]", r.key_path, r.values.join(", "));
+                }
+            }
+        }
         Ok(BrokerResponse::Ok) => println!("ok"),
         Ok(BrokerResponse::Error { message }) => {
             eprintln!("error: {message}");
@@ -106,6 +174,55 @@ fn main() {
             eprintln!("error: {e}");
             process::exit(1);
         }
+    }
+}
+
+fn parse_install_args(args: &[String]) -> BrokerRequest {
+    let mut name: Option<String> = None;
+    let mut use_shim = false;
+    let mut source_path: Option<String> = None;
+    let mut installer_args: Vec<String> = Vec::new();
+    let mut i = 0;
+
+    while i < args.len() {
+        match args[i].as_str() {
+            "--name" => {
+                name = args.get(i + 1).cloned();
+                i += 2;
+            }
+            "--shim" => {
+                use_shim = true;
+                i += 1;
+            }
+            "--" => {
+                installer_args = args[i + 1..].to_vec();
+                break;
+            }
+            other if source_path.is_none() => {
+                source_path = Some(other.to_string());
+                i += 1;
+            }
+            other => {
+                installer_args.push(other.to_string());
+                i += 1;
+            }
+        }
+    }
+
+    let Some(name) = name else {
+        eprintln!("error: --name <app> is required");
+        usage();
+    };
+    let Some(source_path) = source_path else {
+        eprintln!("error: installer or archive path is required");
+        usage();
+    };
+
+    BrokerRequest::Install {
+        name,
+        source_path,
+        args: installer_args,
+        use_shim,
     }
 }
 

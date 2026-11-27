@@ -10,6 +10,10 @@ workspace = true
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+holt-policy.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 holt-abi.workspace = true
@@ -23,8 +27,11 @@ windows-sys = { version = "0.59", features = [
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
     "Win32_Storage_InstallableFileSystems",
+    "Win32_System_Diagnostics_Debug",
     "Win32_System_IO",
     "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
     "Win32_System_Pipes",
     "Win32_System_Registry",
     "Win32_System_Services",

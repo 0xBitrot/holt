@@ -2,6 +2,8 @@
 
 //! `holt-svc` LocalSystem broker service library.
 
+pub mod box_store;
+pub mod installer;
 pub mod rpc;
 
 #[cfg(windows)]

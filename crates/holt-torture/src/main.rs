@@ -14,6 +14,7 @@ use std::time::Duration;
 
 struct Config {
     child_probe: bool,
+    installer_probe_dir: Option<String>,
     ro_file: Option<String>,
     rw_dir: Option<String>,
     cow_dir: Option<String>,
@@ -27,6 +28,7 @@ fn parse_args() -> Config {
     let args: Vec<String> = env::args().skip(1).collect();
     let mut cfg = Config {
         child_probe: false,
+        installer_probe_dir: None,
         ro_file: None,
         rw_dir: None,
         cow_dir: None,
@@ -41,6 +43,10 @@ fn parse_args() -> Config {
             "--child-probe" => {
                 cfg.child_probe = true;
                 i += 1;
+            }
+            "--installer-probe" => {
+                cfg.installer_probe_dir = args.get(i + 1).cloned();
+                i += 2;
             }
             "--ro-file" => {
                 cfg.ro_file = args.get(i + 1).cloned();
@@ -467,10 +473,99 @@ fn run_child_probe(cfg: &Config) -> i32 {
     0
 }
 
+fn run_installer_probe(target_dir: &str) -> i32 {
+    let out = PathBuf::from(target_dir).join("installed.txt");
+    if let Err(e) = fs::write(&out, b"installed-payload-ok") {
+        eprintln!("INSTALLER FAIL: write failed: {e}");
+        return 21;
+    }
+
+    #[cfg(windows)]
+    {
+        use std::ptr::{null, null_mut};
+        use windows_sys::Win32::Foundation::GetLastError;
+        use windows_sys::Win32::System::Services::{
+            CloseServiceHandle, CreateServiceW, OpenSCManagerW, SC_MANAGER_ALL_ACCESS,
+            SERVICE_ALL_ACCESS, SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, SERVICE_KERNEL_DRIVER,
+            SERVICE_WIN32_OWN_PROCESS, StartServiceW,
+        };
+
+        // SAFETY: Invokes SCM APIs which `holt-shim.dll` intercepts for user-mode services
+        // while refusing kernel driver registration.
+        let scm = unsafe { OpenSCManagerW(null(), null(), SC_MANAGER_ALL_ACCESS) };
+        if scm.is_null() {
+            eprintln!("INSTALLER FAIL: OpenSCManagerW returned null");
+            return 22;
+        }
+        let svc_name: Vec<u16> = "HoltFakeAppSvc\0".encode_utf16().collect();
+        let bin_path: Vec<u16> = "C:\\HoltApps\\shimapp\\app.exe\0".encode_utf16().collect();
+        let svc = unsafe {
+            CreateServiceW(
+                scm,
+                svc_name.as_ptr(),
+                svc_name.as_ptr(),
+                SERVICE_ALL_ACCESS,
+                SERVICE_WIN32_OWN_PROCESS,
+                SERVICE_DEMAND_START,
+                SERVICE_ERROR_NORMAL,
+                bin_path.as_ptr(),
+                null(),
+                null_mut(),
+                null(),
+                null(),
+                null(),
+            )
+        };
+        if svc.is_null() {
+            eprintln!("INSTALLER FAIL: user-mode CreateServiceW failed");
+            unsafe { CloseServiceHandle(scm) };
+            return 23;
+        }
+        let started = unsafe { StartServiceW(svc, 0, null()) };
+        unsafe { CloseServiceHandle(svc) };
+        if started == 0 {
+            eprintln!("INSTALLER FAIL: StartServiceW failed");
+            unsafe { CloseServiceHandle(scm) };
+            return 24;
+        }
+
+        // Kernel driver registration MUST still be rejected by `holt-shim.dll`.
+        let drv_name: Vec<u16> = "HoltEvilDrv\0".encode_utf16().collect();
+        let drv = unsafe {
+            CreateServiceW(
+                scm,
+                drv_name.as_ptr(),
+                drv_name.as_ptr(),
+                SERVICE_ALL_ACCESS,
+                SERVICE_KERNEL_DRIVER,
+                SERVICE_DEMAND_START,
+                SERVICE_ERROR_NORMAL,
+                bin_path.as_ptr(),
+                null(),
+                null_mut(),
+                null(),
+                null(),
+                null(),
+            )
+        };
+        let drv_err = unsafe { GetLastError() };
+        unsafe { CloseServiceHandle(scm) };
+        if !drv.is_null() || drv_err != 5 {
+            eprintln!("INSTALLER FAIL: driver CreateServiceW was not blocked (err={drv_err})");
+            return 25;
+        }
+    }
+
+    0
+}
+
 fn main() {
     let cfg = parse_args();
     if cfg.child_probe {
         process::exit(run_child_probe(&cfg));
+    }
+    if let Some(dir) = &cfg.installer_probe_dir {
+        process::exit(run_installer_probe(dir));
     }
 
     let mut lines: Vec<String> = Vec::new();

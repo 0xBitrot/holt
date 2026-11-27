@@ -1,9 +1,10 @@
 //! Windows `LocalSystem` service and `\\.\pipe\holt-broker` RPC listener.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 use std::io::{self, Read, Write};
 use std::mem::{size_of, zeroed};
+use std::path::Path;
 use std::ptr::null_mut;
 use std::sync::{Arc, Mutex};
 
@@ -311,6 +312,30 @@ fn dispatch_request(state: &BrokerState, caller_pid: u32, req: BrokerRequest) ->
             }
             Err(message) => BrokerResponse::Error { message },
         },
+        BrokerRequest::Install {
+            name,
+            source_path,
+            args,
+            use_shim,
+        } => match crate::installer::win::install_application(
+            &state.driver,
+            caller_pid,
+            &name,
+            &source_path,
+            &args,
+            use_shim,
+        ) {
+            Ok(out) => BrokerResponse::Installed {
+                name: out.name,
+                method: out.method,
+                install_dir: out.install_dir,
+                profile_path: out.profile_path,
+                box_id_hex: out.box_id_hex,
+                exit_code: out.exit_code,
+                files_installed: out.files_installed,
+            },
+            Err(message) => BrokerResponse::Error { message },
+        },
         BrokerRequest::Stats { box_id_hex } => match parse_box_id(&box_id_hex) {
             Ok(id) => match state.driver.query_stats(id) {
                 Ok(s) => BrokerResponse::Stats {
@@ -342,6 +367,48 @@ fn dispatch_request(state: &BrokerState, caller_pid: u32, req: BrokerRequest) ->
                 })
                 .unwrap_or_default();
             BrokerResponse::Boxes { boxes }
+        }
+        BrokerRequest::StoredBoxes => {
+            let active_ids: BTreeSet<String> = state
+                .boxes
+                .lock()
+                .map(|m| m.keys().map(format_box_id).collect())
+                .unwrap_or_default();
+            match crate::box_store::list_stored_boxes_in(
+                Path::new(crate::box_store::HOLT_BOXES_ROOT),
+                &active_ids,
+            ) {
+                Ok(boxes) => BrokerResponse::StoredBoxes { boxes },
+                Err(message) => BrokerResponse::Error { message },
+            }
+        }
+        BrokerRequest::Diff { box_id_hex } => {
+            let is_active = parse_box_id(&box_id_hex)
+                .ok()
+                .and_then(|id| state.boxes.lock().ok().map(|m| m.contains_key(&id)))
+                .unwrap_or(false);
+            match crate::box_store::diff_box(&box_id_hex, is_active) {
+                Ok((canonical, fs_entries, reg_entries)) => BrokerResponse::Diff {
+                    box_id_hex: canonical,
+                    fs_entries,
+                    reg_entries,
+                },
+                Err(message) => BrokerResponse::Error { message },
+            }
+        }
+        BrokerRequest::Wipe { box_id_hex } => {
+            let is_active = parse_box_id(&box_id_hex)
+                .ok()
+                .and_then(|id| state.boxes.lock().ok().map(|m| m.contains_key(&id)))
+                .unwrap_or(false);
+            match crate::box_store::wipe_box_in(
+                Path::new(crate::box_store::HOLT_BOXES_ROOT),
+                &box_id_hex,
+                is_active,
+            ) {
+                Ok(()) => BrokerResponse::Ok,
+                Err(message) => BrokerResponse::Error { message },
+            }
         }
         BrokerRequest::Kill { box_id_hex } => match parse_box_id(&box_id_hex) {
             Ok(id) => {

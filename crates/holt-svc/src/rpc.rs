@@ -29,6 +29,27 @@ pub struct BoxSummary {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StoredBoxSummary {
+    pub box_id_hex: String,
+    pub active: bool,
+    pub fs_file_count: u64,
+    pub fs_total_bytes: u64,
+    pub has_reg_hive: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DiffFsEntry {
+    pub logical_path: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DiffRegEntry {
+    pub key_path: String,
+    pub values: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "cmd", rename_all = "kebab-case")]
 pub enum BrokerRequest {
     Ping,
@@ -39,10 +60,23 @@ pub enum BrokerRequest {
         cwd: Option<String>,
         wait: bool,
     },
+    Install {
+        name: String,
+        source_path: String,
+        args: Vec<String>,
+        use_shim: bool,
+    },
     Stats {
         box_id_hex: String,
     },
     List,
+    StoredBoxes,
+    Diff {
+        box_id_hex: String,
+    },
+    Wipe {
+        box_id_hex: String,
+    },
     Kill {
         box_id_hex: String,
     },
@@ -60,11 +94,28 @@ pub enum BrokerResponse {
         exit_code: Option<u32>,
         stats: Option<BoxStats>,
     },
+    Installed {
+        name: String,
+        method: String,
+        install_dir: String,
+        profile_path: String,
+        box_id_hex: Option<String>,
+        exit_code: u32,
+        files_installed: u64,
+    },
     Stats {
         stats: BoxStats,
     },
     Boxes {
         boxes: Vec<BoxSummary>,
+    },
+    StoredBoxes {
+        boxes: Vec<StoredBoxSummary>,
+    },
+    Diff {
+        box_id_hex: String,
+        fs_entries: Vec<DiffFsEntry>,
+        reg_entries: Vec<DiffRegEntry>,
     },
     Ok,
     Error {
