@@ -10,7 +10,9 @@ use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use holt_policy::{ExpansionContext, Profile, compile_profile};
+use holt_policy::{
+    ExpansionContext, MountRule, Profile, ProfileMountMode, ProfileTier, compile_profile,
+};
 use windows_sys::Win32::Foundation::{
     CloseHandle, FILETIME, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
 };
@@ -72,6 +74,7 @@ pub struct ActiveBox {
     pub root_pid: u32,
     pub job_handle: HANDLE,
     pub process_handle: HANDLE,
+    pub _desktop: Option<crate::desktop::IsolatedDesktop>,
 }
 
 // SAFETY: Windows kernel handles are process-global values safe to transfer across threads.
@@ -137,12 +140,11 @@ pub fn launch_sandboxed_with_shim(
     wait: bool,
     install_shim_dll: Option<&Path>,
 ) -> Result<LaunchOutcome, String> {
-    let profile = Profile::from_toml(profile_toml).map_err(|e| e.to_string())?;
+    let mut profile = Profile::from_toml(profile_toml).map_err(|e| e.to_string())?;
     let (caller_token, username) = open_caller_token_and_user(caller_pid)?;
     let _token_guard = HandleGuard(caller_token);
 
     let ctx = build_expansion_context(&username)?;
-    let compiled = compile_profile(&profile, &ctx).map_err(|e| e.to_string())?;
 
     let low_token = create_low_il_restricted_token(caller_token, &username)?;
     let _low_guard = HandleGuard(low_token);
@@ -151,6 +153,18 @@ pub fn launch_sandboxed_with_shim(
     let box_id = generate_box_id(caller_pid);
     let box_id_hex = crate::rpc::format_box_id(&box_id);
     prepare_box_delta_dirs(&box_id_hex)?;
+
+    // Mount per-box host portal directories: `Portal\In` (ReadOnly) and `Portal\Out` (DirectRw).
+    profile.mounts.push(MountRule {
+        path: format!(r"C:\HoltBoxes\{box_id_hex}\Portal\In"),
+        mode: ProfileMountMode::ReadOnly,
+    });
+    profile.mounts.push(MountRule {
+        path: format!(r"C:\HoltBoxes\{box_id_hex}\Portal\Out"),
+        mode: ProfileMountMode::DirectRw,
+    });
+    let compiled = compile_profile(&profile, &ctx).map_err(|e| e.to_string())?;
+
     crate::reg_hive::mount_box_hive(&box_id_hex)?;
     let mut hive_guard = HiveMountGuard(Some(box_id_hex.clone()));
     let box_root_nt = format!(
@@ -162,7 +176,21 @@ pub fn launch_sandboxed_with_shim(
         box_id_hex
     );
 
-    let pi = spawn_suspended(low_token, exe_path, args, cwd)?;
+    let isolated_desktop = if profile.tier == ProfileTier::SecureDesktop {
+        let target_session = query_token_session_id(low_token)?;
+        Some(crate::desktop::create_isolated_desktop(
+            &box_id_hex,
+            target_session,
+        )?)
+    } else {
+        None
+    };
+    let desktop_spec = isolated_desktop
+        .as_ref()
+        .map(|d| d.desktop_spec.as_str())
+        .unwrap_or(r"WinSta0\Default");
+
+    let pi = spawn_suspended(low_token, exe_path, args, cwd, desktop_spec)?;
     let _thread_guard = HandleGuard(pi.hThread);
 
     // Assign to Job Object before applying session-bound UI restrictions or resuming.
@@ -253,6 +281,7 @@ pub fn launch_sandboxed_with_shim(
         root_pid: pi.dwProcessId,
         job_handle: job,
         process_handle: pi.hProcess,
+        _desktop: isolated_desktop,
     };
 
     if wait {
@@ -585,6 +614,7 @@ fn spawn_suspended(
     exe_path: &str,
     args: &[String],
     cwd: Option<&str>,
+    desktop_spec: &str,
 ) -> Result<PROCESS_INFORMATION, String> {
     let mut attr_size: usize = 0;
     // SAFETY: Queries required byte size for a 1-attribute thread attribute list.
@@ -619,7 +649,7 @@ fn spawn_suspended(
         return Err("UpdateProcThreadAttribute(MITIGATION_POLICY) failed".to_string());
     }
 
-    let mut desktop = to_wide_nul(r"WinSta0\Default");
+    let mut desktop = to_wide_nul(desktop_spec);
     let mut si: STARTUPINFOEXW = unsafe { zeroed() };
     si.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
     si.StartupInfo.lpDesktop = desktop.as_mut_ptr();
@@ -727,8 +757,12 @@ fn prepare_box_delta_dirs(box_id_hex: &str) -> Result<(), String> {
     )?;
     let box_dir = format!(r"C:\HoltBoxes\{box_id_hex}");
     let low_rw_sddl = "D:(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)(A;OICI;GA;;;WD)S:(ML;OICI;NW;;;LW)";
+    let ro_portal_sddl = "D:(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)(A;OICI;GRGX;;;WD)";
     create_dir_with_sddl(&box_dir, low_rw_sddl)?;
     create_dir_with_sddl(&format!(r"{box_dir}\FS"), low_rw_sddl)?;
+    create_dir_with_sddl(&format!(r"{box_dir}\Portal"), ro_portal_sddl)?;
+    create_dir_with_sddl(&format!(r"{box_dir}\Portal\In"), ro_portal_sddl)?;
+    create_dir_with_sddl(&format!(r"{box_dir}\Portal\Out"), low_rw_sddl)?;
     Ok(())
 }
 
@@ -836,6 +870,28 @@ fn queue_install_shim_apc(
         }));
     }
     Ok(())
+}
+
+fn query_token_session_id(token: HANDLE) -> Result<u32, String> {
+    let mut sess: u32 = 0;
+    let mut needed: u32 = 0;
+    // SAFETY: Queries 4-byte `TokenSessionId` on valid primary token handle.
+    if unsafe {
+        GetTokenInformation(
+            token,
+            TokenSessionId,
+            (&mut sess as *mut u32).cast(),
+            size_of::<u32>() as u32,
+            &mut needed,
+        )
+    } == 0
+    {
+        return Err(format!(
+            "GetTokenInformation(TokenSessionId) failed: Win32 error {}",
+            unsafe { GetLastError() }
+        ));
+    }
+    Ok(sess)
 }
 
 fn generate_box_id(caller_pid: u32) -> [u8; 16] {

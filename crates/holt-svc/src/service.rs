@@ -419,5 +419,33 @@ fn dispatch_request(state: &BrokerState, caller_pid: u32, req: BrokerRequest) ->
             }
             Err(message) => BrokerResponse::Error { message },
         },
+        BrokerRequest::PortalImportFile {
+            box_id_hex,
+            host_src_path,
+            dest_name,
+        } => match crate::portal::import_file(&box_id_hex, &host_src_path, dest_name.as_deref()) {
+            Ok((path, bytes)) => BrokerResponse::PortalTransferred { path, bytes },
+            Err(message) => BrokerResponse::Error { message },
+        },
+        BrokerRequest::PortalExportFile {
+            box_id_hex,
+            src_name,
+            host_dst_path,
+        } => match crate::portal::export_file(&box_id_hex, &src_name, &host_dst_path) {
+            Ok(bytes) => BrokerResponse::PortalTransferred {
+                path: host_dst_path,
+                bytes,
+            },
+            Err(message) => BrokerResponse::Error { message },
+        },
+        BrokerRequest::PortalPasteText { box_id_hex, text } => {
+            match crate::portal::paste_clipboard(&box_id_hex, &text) {
+                Ok((path, bytes)) => BrokerResponse::PortalTransferred {
+                    path,
+                    bytes: bytes as u64,
+                },
+                Err(message) => BrokerResponse::Error { message },
+            }
+        }
     }
 }

@@ -28,7 +28,7 @@ fn send_rpc(_req: &BrokerRequest) -> Result<BrokerResponse, String> {
 
 fn usage() -> ! {
     eprintln!(
-        "Usage:\n  holt ping\n  holt ps\n  holt boxes\n  holt stats <box-id>\n  holt diff <box-id>\n  holt wipe <box-id>\n  holt kill <box-id>\n  holt install --name <app> [--shim] <archive.zip|setup.exe|pkg.msi> [-- args...]\n  holt run --profile <file.toml> [--no-wait] [--cwd <dir>] -- <exe> [args...]"
+        "Usage:\n  holt ping\n  holt ps\n  holt boxes\n  holt stats <box-id>\n  holt diff <box-id>\n  holt wipe <box-id>\n  holt kill <box-id>\n  holt portal import <box-id> <host-file> [dest-name]\n  holt portal export <box-id> <portal-name> <host-dest>\n  holt portal paste <box-id> <text>\n  holt install --name <app> [--shim] <archive.zip|setup.exe|pkg.msi> [-- args...]\n  holt run --profile <file.toml> [--no-wait] [--cwd <dir>] -- <exe> [args...]"
     );
     process::exit(2);
 }
@@ -67,6 +67,7 @@ fn main() {
                 box_id_hex: id.clone(),
             }
         }
+        "portal" => parse_portal_args(&args[1..]),
         "install" => parse_install_args(&args[1..]),
         "run" => parse_run_args(&args[1..]),
         _ => usage(),
@@ -165,6 +166,9 @@ fn main() {
                 }
             }
         }
+        Ok(BrokerResponse::PortalTransferred { path, bytes }) => {
+            println!("transferred={bytes} path={path}");
+        }
         Ok(BrokerResponse::Ok) => println!("ok"),
         Ok(BrokerResponse::Error { message }) => {
             eprintln!("error: {message}");
@@ -174,6 +178,44 @@ fn main() {
             eprintln!("error: {e}");
             process::exit(1);
         }
+    }
+}
+
+fn parse_portal_args(args: &[String]) -> BrokerRequest {
+    let Some(sub) = args.first().map(String::as_str) else {
+        usage();
+    };
+    match sub {
+        "import" => {
+            let (Some(id), Some(src)) = (args.get(1), args.get(2)) else {
+                usage();
+            };
+            BrokerRequest::PortalImportFile {
+                box_id_hex: id.clone(),
+                host_src_path: src.clone(),
+                dest_name: args.get(3).cloned(),
+            }
+        }
+        "export" => {
+            let (Some(id), Some(name), Some(dst)) = (args.get(1), args.get(2), args.get(3)) else {
+                usage();
+            };
+            BrokerRequest::PortalExportFile {
+                box_id_hex: id.clone(),
+                src_name: name.clone(),
+                host_dst_path: dst.clone(),
+            }
+        }
+        "paste" => {
+            let (Some(id), Some(text)) = (args.get(1), args.get(2)) else {
+                usage();
+            };
+            BrokerRequest::PortalPasteText {
+                box_id_hex: id.clone(),
+                text: text.clone(),
+            }
+        }
+        _ => usage(),
     }
 }
 

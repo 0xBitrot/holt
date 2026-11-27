@@ -80,6 +80,20 @@ pub enum BrokerRequest {
     Kill {
         box_id_hex: String,
     },
+    PortalImportFile {
+        box_id_hex: String,
+        host_src_path: String,
+        dest_name: Option<String>,
+    },
+    PortalExportFile {
+        box_id_hex: String,
+        src_name: String,
+        host_dst_path: String,
+    },
+    PortalPasteText {
+        box_id_hex: String,
+        text: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -116,6 +130,10 @@ pub enum BrokerResponse {
         box_id_hex: String,
         fs_entries: Vec<DiffFsEntry>,
         reg_entries: Vec<DiffRegEntry>,
+    },
+    PortalTransferred {
+        path: String,
+        bytes: u64,
     },
     Ok,
     Error {

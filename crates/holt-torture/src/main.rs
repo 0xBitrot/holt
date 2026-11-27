@@ -15,6 +15,7 @@ use std::time::Duration;
 struct Config {
     child_probe: bool,
     installer_probe_dir: Option<String>,
+    desktop_probe_out: Option<String>,
     ro_file: Option<String>,
     rw_dir: Option<String>,
     cow_dir: Option<String>,
@@ -29,6 +30,7 @@ fn parse_args() -> Config {
     let mut cfg = Config {
         child_probe: false,
         installer_probe_dir: None,
+        desktop_probe_out: None,
         ro_file: None,
         rw_dir: None,
         cow_dir: None,
@@ -46,6 +48,10 @@ fn parse_args() -> Config {
             }
             "--installer-probe" => {
                 cfg.installer_probe_dir = args.get(i + 1).cloned();
+                i += 2;
+            }
+            "--desktop-probe" => {
+                cfg.desktop_probe_out = args.get(i + 1).cloned();
                 i += 2;
             }
             "--ro-file" => {
@@ -559,6 +565,53 @@ fn run_installer_probe(target_dir: &str) -> i32 {
     0
 }
 
+fn run_desktop_probe(out_path: &str) -> i32 {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::StationsAndDesktops::{
+            GetThreadDesktop, GetUserObjectInformationW, UOI_NAME,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+
+        // SAFETY: Queries desktop handle and name for the current thread.
+        let hdesk = unsafe { GetThreadDesktop(GetCurrentThreadId()) };
+        if hdesk.is_null() {
+            eprintln!("DESKTOP FAIL: GetThreadDesktop returned null");
+            return 31;
+        }
+        let mut buf = [0u16; 128];
+        let mut needed = 0u32;
+        let ok = unsafe {
+            GetUserObjectInformationW(
+                hdesk,
+                UOI_NAME,
+                buf.as_mut_ptr().cast(),
+                (buf.len() * 2) as u32,
+                &mut needed,
+            )
+        };
+        if ok == 0 {
+            eprintln!("DESKTOP FAIL: GetUserObjectInformationW failed");
+            return 32;
+        }
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let name = String::from_utf16_lossy(&buf[..end]);
+        if let Err(e) = fs::write(out_path, name.as_bytes()) {
+            eprintln!("DESKTOP FAIL: write failed: {e}");
+            return 33;
+        }
+        if !name.starts_with("HoltDesk_") {
+            eprintln!("DESKTOP FAIL: expected HoltDesk_*, got {name}");
+            return 34;
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = out_path;
+    }
+    0
+}
+
 fn main() {
     let cfg = parse_args();
     if cfg.child_probe {
@@ -566,6 +619,9 @@ fn main() {
     }
     if let Some(dir) = &cfg.installer_probe_dir {
         process::exit(run_installer_probe(dir));
+    }
+    if let Some(out) = &cfg.desktop_probe_out {
+        process::exit(run_desktop_probe(out));
     }
 
     let mut lines: Vec<String> = Vec::new();

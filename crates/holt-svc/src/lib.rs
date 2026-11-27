@@ -4,8 +4,11 @@
 
 pub mod box_store;
 pub mod installer;
+pub mod portal;
 pub mod rpc;
 
+#[cfg(windows)]
+pub mod desktop;
 #[cfg(windows)]
 pub mod driver;
 #[cfg(windows)]
