@@ -132,6 +132,34 @@ pub fn render_installed_profile(name: &str, install_dir: &str, save_dir: &str) -
     )
 }
 
+/// Lists all TOML profiles stored under `profiles_root`.
+pub fn list_profiles_in(profiles_root: &Path) -> Result<Vec<crate::rpc::ProfileEntry>, String> {
+    let mut out = Vec::new();
+    let entries = match fs::read_dir(profiles_root) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+        Err(e) => return Err(format!("failed reading {}: {e}", profiles_root.display())),
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|e| e.to_str()) != Some("toml") {
+            continue;
+        }
+        let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if let Ok(toml) = fs::read_to_string(&p) {
+            out.push(crate::rpc::ProfileEntry {
+                name: stem.to_string(),
+                path: p.to_string_lossy().into_owned(),
+                toml,
+            });
+        }
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(out)
+}
+
 /// Counts regular files recursively under `dir`.
 pub fn count_files_recursive(dir: &Path) -> u64 {
     let Ok(rd) = fs::read_dir(dir) else {

@@ -50,6 +50,13 @@ pub struct DiffRegEntry {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProfileEntry {
+    pub name: String,
+    pub path: String,
+    pub toml: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "cmd", rename_all = "kebab-case")]
 pub enum BrokerRequest {
     Ping,
@@ -94,6 +101,11 @@ pub enum BrokerRequest {
         box_id_hex: String,
         text: String,
     },
+    ListProfiles,
+    SaveProfile {
+        name: String,
+        toml: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -130,6 +142,9 @@ pub enum BrokerResponse {
         box_id_hex: String,
         fs_entries: Vec<DiffFsEntry>,
         reg_entries: Vec<DiffRegEntry>,
+    },
+    Profiles {
+        profiles: Vec<ProfileEntry>,
     },
     PortalTransferred {
         path: String,

@@ -584,5 +584,45 @@ fn dispatch_request(
                 Err(message) => BrokerResponse::Error { message },
             }
         }
+        BrokerRequest::ListProfiles => {
+            match crate::installer::list_profiles_in(Path::new(
+                crate::installer::HOLT_PROFILES_ROOT,
+            )) {
+                Ok(profiles) => BrokerResponse::Profiles { profiles },
+                Err(message) => BrokerResponse::Error { message },
+            }
+        }
+        BrokerRequest::SaveProfile { name, toml } => {
+            if !caller.is_admin {
+                return BrokerResponse::Error {
+                    message:
+                        "access denied: saving machine-wide profiles requires an elevated administrator"
+                            .to_string(),
+                };
+            }
+            let safe_name = match crate::installer::validate_app_name(&name) {
+                Ok(n) => n,
+                Err(message) => return BrokerResponse::Error { message },
+            };
+            if let Err(e) = holt_policy::Profile::from_toml(&toml) {
+                return BrokerResponse::Error {
+                    message: e.to_string(),
+                };
+            }
+            let ro_root_sddl = "D:(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)(A;OICI;GRGX;;;WD)";
+            if let Err(message) = crate::launcher::create_dir_with_sddl(
+                crate::installer::HOLT_PROFILES_ROOT,
+                ro_root_sddl,
+            ) {
+                return BrokerResponse::Error { message };
+            }
+            let path = format!(r"{}\{safe_name}.toml", crate::installer::HOLT_PROFILES_ROOT);
+            match std::fs::write(&path, &toml) {
+                Ok(()) => BrokerResponse::Ok,
+                Err(e) => BrokerResponse::Error {
+                    message: format!("failed writing {path}: {e}"),
+                },
+            }
+        }
     }
 }

@@ -166,6 +166,15 @@ fn main() {
                 }
             }
         }
+        Ok(BrokerResponse::Profiles { profiles }) => {
+            if profiles.is_empty() {
+                println!("no profiles");
+            } else {
+                for p in profiles {
+                    println!("{}  {}", p.name, p.path);
+                }
+            }
+        }
         Ok(BrokerResponse::PortalTransferred { path, bytes }) => {
             println!("transferred={bytes} path={path}");
         }
