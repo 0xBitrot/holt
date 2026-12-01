@@ -9,6 +9,7 @@ extern crate alloc;
 pub mod delta;
 #[cfg(any(test, feature = "oracle"))]
 pub mod memfs;
+pub mod meta_log;
 #[cfg(any(test, feature = "oracle"))]
 pub mod overlay;
 pub mod path;
@@ -26,6 +27,10 @@ pub use delta::{
 pub use holt_abi::MountMode;
 #[cfg(any(test, feature = "oracle"))]
 pub use memfs::{FsEntry, ListedEntry, MemFs, VfsError};
+pub use meta_log::{
+    META_LOG_HEADER_SIZE, META_LOG_MAGIC, META_LOG_VERSION, META_RECORD_TAG, MetaLogError, MetaOp,
+    compact_meta_log, encode_header, encode_record, replay_meta_log,
+};
 #[cfg(any(test, feature = "oracle"))]
 pub use overlay::OverlayVfs;
 pub use path::{CanonicalNtPath, PathError};
