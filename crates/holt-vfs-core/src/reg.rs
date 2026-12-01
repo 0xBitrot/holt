@@ -1,5 +1,5 @@
 //! Pure `#![no_std]` NT registry path normalizer, host-secret firewall, and
-//! per-box registry hive overlay mapper (`\REGISTRY\MACHINE\HOLTBOX_<box_hex>\...`).
+//! per-box registry hive overlay mapper (`\REGISTRY\A\HOLT_<box_hex>\...`).
 
 use alloc::vec::Vec;
 
@@ -9,7 +9,7 @@ const REGISTRY_ROOT_UPPER: &[u8] = b"\\REGISTRY\\";
 const MACHINE_PREFIX_UPPER: &[u8] = b"\\REGISTRY\\MACHINE\\";
 const USER_PREFIX_UPPER: &[u8] = b"\\REGISTRY\\USER\\";
 const SOFTWARE_PREFIX_UPPER: &[u8] = b"\\REGISTRY\\MACHINE\\SOFTWARE";
-const HOLTBOX_PREFIX_UPPER: &[u8] = b"\\REGISTRY\\MACHINE\\HOLTBOX_";
+const HOLTBOX_PREFIX_UPPER: &[u8] = b"\\REGISTRY\\A\\HOLT_";
 const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
 
 /// Exact prefixes under `\REGISTRY\MACHINE\` unconditionally hidden from sandboxes.
@@ -43,7 +43,7 @@ const DENIED_USER_SUBKEYS: &[&[u8]] = &[
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RegOverlayMatch {
     HostKey,
-    /// Key resides inside the caller's own `\REGISTRY\MACHINE\HOLTBOX_<box_hex>` hive.
+    /// Key resides inside the caller's own `\REGISTRY\A\HOLT_<box_hex>` hive.
     OwnBoxOverlay {
         logical_key: Option<Vec<u16>>,
     },
@@ -89,7 +89,7 @@ pub fn normalize_reg_path(root: Option<&[u16]>, complete_name: Option<&[u16]>) -
     Some(out)
 }
 
-/// Builds `\REGISTRY\MACHINE\HOLTBOX_<32-UPPER-HEX>` for `box_id`.
+/// Builds `\REGISTRY\A\HOLT_<32-UPPER-HEX>` for `box_id`.
 pub fn box_reg_root_upper(box_id: &[u8; 16]) -> Option<Vec<u16>> {
     let total = HOLTBOX_PREFIX_UPPER.len() + 32;
     let mut out = Vec::new();
@@ -217,7 +217,7 @@ pub fn classify_registry_path(full_upper: &[u16]) -> RegDecision {
     RegDecision::ReadOnlySystem
 }
 
-/// Maps `\REGISTRY\<tail>` into `\REGISTRY\MACHINE\HOLTBOX_<box_hex>\<tail>`.
+/// Maps `\REGISTRY\<tail>` into `\REGISTRY\A\HOLT_<box_hex>\<tail>`.
 pub fn map_reg_to_overlay(box_id: &[u8; 16], full_upper: &[u16]) -> Option<Vec<u16>> {
     if !starts_with_ascii(full_upper, REGISTRY_ROOT_UPPER) {
         return None;
@@ -233,7 +233,7 @@ pub fn map_reg_to_overlay(box_id: &[u8; 16], full_upper: &[u16]) -> Option<Vec<u
     Some(out)
 }
 
-/// Returns ordered intermediate overlay keys between `\REGISTRY\MACHINE\HOLTBOX_<hex>`
+/// Returns ordered intermediate overlay keys between `\REGISTRY\A\HOLT_<hex>`
 /// and `overlay_key` (excluding `overlay_key` itself) so parent skeleton keys can be created.
 pub fn reg_ancestor_keys(box_id: &[u8; 16], overlay_key: &[u16]) -> Option<Vec<Vec<u16>>> {
     let root = box_reg_root_upper(box_id)?;
@@ -251,7 +251,11 @@ pub fn reg_ancestor_keys(box_id: &[u8; 16], overlay_key: &[u16]) -> Option<Vec<V
                 cur.try_reserve(1 + seg.len()).ok()?;
                 cur.push(b'\\' as u16);
                 cur.extend_from_slice(seg);
-                ancestors.push(cur.clone());
+                let mut snap = Vec::new();
+                snap.try_reserve_exact(cur.len()).ok()?;
+                snap.extend_from_slice(&cur);
+                ancestors.try_reserve(1).ok()?;
+                ancestors.push(snap);
             }
             start = idx + 1;
         }
@@ -332,6 +336,7 @@ mod tests {
         assert_eq!(classify_registry_path(&full), RegDecision::OverlayCoW);
 
         let overlay = map_reg_to_overlay(&box_a, &full).unwrap();
+        assert!(String::from_utf16_lossy(&overlay).starts_with(r"\REGISTRY\A\HOLT_"));
         assert_eq!(
             classify_reg_overlay(&overlay, &box_a),
             RegOverlayMatch::OwnBoxOverlay {
@@ -341,6 +346,13 @@ mod tests {
         assert_eq!(
             classify_reg_overlay(&overlay, &box_b),
             RegOverlayMatch::OtherBoxOverlay
+        );
+        assert_eq!(
+            classify_reg_overlay(
+                &u16s(r"\REGISTRY\MACHINE\HOLTBOX_11111111111111111111111111111111"),
+                &box_a
+            ),
+            RegOverlayMatch::HostKey
         );
 
         let ancestors = reg_ancestor_keys(&box_a, &overlay).unwrap();

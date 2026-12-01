@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 
 use holt_abi::MAX_UTF16_PATH_UNITS;
 
-use crate::upcase::{fold_utf16, nt_upcase_unit};
+use crate::upcase::{nt_upcase_unit, try_fold_utf16};
 
 const BACKSLASH: u16 = b'\\' as u16;
 const SLASH: u16 = b'/' as u16;
@@ -33,6 +33,7 @@ pub enum PathError {
     StreamInDirectoryComponent,
     EmptyStreamName,
     TooDeep,
+    OutOfMemory,
 }
 
 /// Maximum number of path segments accepted after normalization.
@@ -82,6 +83,9 @@ impl CanonicalNtPath {
             while end < raw.len() && raw[end] != BACKSLASH {
                 end += 1;
             }
+            raw_parts
+                .try_reserve(1)
+                .map_err(|_| PathError::OutOfMemory)?;
             raw_parts.push(&raw[start..end]);
             start = end;
         }
@@ -110,9 +114,17 @@ impl CanonicalNtPath {
             return Err(PathError::InvalidDeviceName);
         }
 
-        let mut segments: Vec<Vec<u16>> = Vec::with_capacity(raw_parts.len());
-        segments.push(DEVICE_UPPER.to_vec());
-        segments.push(fold_utf16(dev_raw));
+        let mut segments: Vec<Vec<u16>> = Vec::new();
+        segments
+            .try_reserve_exact(raw_parts.len())
+            .map_err(|_| PathError::OutOfMemory)?;
+        let mut dev_prefix = Vec::new();
+        dev_prefix
+            .try_reserve_exact(DEVICE_UPPER.len())
+            .map_err(|_| PathError::OutOfMemory)?;
+        dev_prefix.extend_from_slice(&DEVICE_UPPER);
+        segments.push(dev_prefix);
+        segments.push(try_fold_utf16(dev_raw).ok_or(PathError::OutOfMemory)?);
 
         let mut ads_name: Option<Vec<u16>> = None;
         let last_idx = raw_parts.len() - 1;
@@ -127,7 +139,7 @@ impl CanonicalNtPath {
                 if stream.is_empty() {
                     return Err(PathError::EmptyStreamName);
                 }
-                ads_name = Some(fold_utf16(stream));
+                ads_name = Some(try_fold_utf16(stream).ok_or(PathError::OutOfMemory)?);
                 &part[..colon_pos]
             } else {
                 part
@@ -146,7 +158,7 @@ impl CanonicalNtPath {
             if segments.len() >= MAX_PATH_DEPTH {
                 return Err(PathError::TooDeep);
             }
-            segments.push(fold_utf16(base));
+            segments.push(try_fold_utf16(base).ok_or(PathError::OutOfMemory)?);
         }
 
         Ok(Self { segments, ads_name })
@@ -226,8 +238,19 @@ impl CanonicalNtPath {
         if self.segments.len() >= MAX_PATH_DEPTH {
             return Err(PathError::TooDeep);
         }
-        let mut segments = self.segments.clone();
-        segments.push(fold_utf16(child));
+        let mut segments = Vec::new();
+        segments
+            .try_reserve_exact(self.segments.len() + 1)
+            .map_err(|_| PathError::OutOfMemory)?;
+        for seg in &self.segments {
+            let mut cloned = Vec::new();
+            cloned
+                .try_reserve_exact(seg.len())
+                .map_err(|_| PathError::OutOfMemory)?;
+            cloned.extend_from_slice(seg);
+            segments.push(cloned);
+        }
+        segments.push(try_fold_utf16(child).ok_or(PathError::OutOfMemory)?);
         Ok(Self {
             segments,
             ads_name: None,
@@ -242,6 +265,18 @@ impl CanonicalNtPath {
                 .iter()
                 .zip(other.segments.iter())
                 .all(|(a, b)| a == b)
+    }
+
+    /// Fallibly formats the canonical path (without ADS suffix) into UTF-16 code units.
+    pub fn try_to_utf16(&self) -> Option<Vec<u16>> {
+        let total_len: usize = self.segments.iter().map(|s| 1 + s.len()).sum();
+        let mut out = Vec::new();
+        out.try_reserve_exact(total_len).ok()?;
+        for seg in &self.segments {
+            out.push(BACKSLASH);
+            out.extend_from_slice(seg);
+        }
+        Some(out)
     }
 
     /// Formats the canonical path (without ADS suffix) back into UTF-16 code units.

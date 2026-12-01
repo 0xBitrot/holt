@@ -45,7 +45,7 @@ impl RadixTrie {
 
     /// Returns a zero-copy validated view over the underlying binary trie.
     pub fn view(&self) -> PolicyBlobView<'_> {
-        PolicyBlobView::parse(&self.blob).expect("RadixTrie blob validated at construction")
+        PolicyBlobView::parse_trusted(&self.blob).expect("RadixTrie blob validated at construction")
     }
 
     /// Resolves `path` via longest segment-boundary prefix match.

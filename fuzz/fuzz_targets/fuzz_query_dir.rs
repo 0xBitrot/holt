@@ -34,7 +34,9 @@ fuzz_target!(|data: &[u8]| {
 
         // Exercise cursor pagination over the same entries.
         let dir = CanonicalNtPath::parse_str(r"\Device\HarddiskVolume3\Dir").unwrap();
-        let trie = RadixTrieBuilder::new(MountMode::OverlayCoW).build().unwrap();
+        let trie = RadixTrieBuilder::new(MountMode::OverlayCoW)
+            .build()
+            .unwrap();
         let mut cursor = DirEnumCursor::build_merged(&dir, &trie, &entries, &[], &[], false, None);
         let mut page = vec![0u8; 256];
         for _ in 0..8 {

@@ -8,6 +8,7 @@
 use alloc::vec::Vec;
 
 use crate::path::CanonicalNtPath;
+use crate::upcase::nt_upcase_unit;
 
 const NAMEDPIPE_UPPER: [u16; 9] = [
     b'N' as u16,
@@ -22,6 +23,8 @@ const NAMEDPIPE_UPPER: [u16; 9] = [
 ];
 
 const NPFS_DEVICE_PREFIX: &[u8] = br"\Device\NamedPipe\";
+const MSFS_DEVICE_PREFIX: &[u8] = br"\Device\Mailslot\";
+const MAILSLOT_PREFIX_UPPER: &[u8] = br"\DEVICE\MAILSLOT";
 const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
 
 /// Exact uppercase pipe names blocked unconditionally for sandboxed callers.
@@ -150,6 +153,62 @@ pub fn classify_named_pipe_for_box(path: &CanonicalNtPath, box_id: &[u8; 16]) ->
     PipeAction::Reparse(out)
 }
 
+/// Evaluates a canonical uppercase `\Device\Mailslot\*` path in the context of
+/// `box_id`, blocking root enumeration and cross-box mailslot access while
+/// reparsing allowed intra-box mailslots to `\Device\Mailslot\HOLT.<box_hex>.<name>`.
+pub fn classify_mailslot_path(canonical_upper: &[u16], box_id: [u8; 16]) -> PipeAction {
+    let prefix_len = MAILSLOT_PREFIX_UPPER.len();
+    if canonical_upper.len() < prefix_len
+        || !starts_with_ascii_u16_folded(canonical_upper, MAILSLOT_PREFIX_UPPER)
+    {
+        return PipeAction::NotANamedPipe;
+    }
+    if canonical_upper.len() == prefix_len {
+        return PipeAction::DenyHostAgent;
+    }
+    if canonical_upper[prefix_len] != b'\\' as u16 {
+        return PipeAction::NotANamedPipe;
+    }
+
+    let mut rest = &canonical_upper[prefix_len + 1..];
+    while let Some(&first) = rest.first()
+        && first == b'\\' as u16
+    {
+        rest = &rest[1..];
+    }
+    if rest.is_empty() {
+        return PipeAction::DenyHostAgent;
+    }
+
+    let first_seg = match rest.iter().position(|&c| c == b'\\' as u16) {
+        Some(pos) => &rest[..pos],
+        None => rest,
+    };
+    let own_prefix = box_pipe_prefix_ascii(&box_id);
+    if starts_with_ascii_u16_folded(first_seg, b"HOLT.") {
+        if first_seg.len() > own_prefix.len()
+            && starts_with_ascii_u16_folded(first_seg, &own_prefix)
+        {
+            return PipeAction::PassThrough;
+        }
+        return PipeAction::DenyHostAgent;
+    }
+
+    let total_units = MSFS_DEVICE_PREFIX.len() + own_prefix.len() + rest.len();
+    let mut out = Vec::new();
+    if out.try_reserve_exact(total_units).is_err() {
+        return PipeAction::DenyHostAgent;
+    }
+    for &b in MSFS_DEVICE_PREFIX {
+        out.push(b as u16);
+    }
+    for &b in &own_prefix {
+        out.push(b as u16);
+    }
+    out.extend_from_slice(rest);
+    PipeAction::Reparse(out)
+}
+
 /// Formats `HOLT.<32-UPPER-HEX>.` (38 ASCII bytes).
 fn box_pipe_prefix_ascii(box_id: &[u8; 16]) -> [u8; 38] {
     let mut out = [0u8; 38];
@@ -178,6 +237,14 @@ fn starts_with_ascii_u16(units: &[u16], ascii: &[u8]) -> bool {
             .iter()
             .zip(ascii.iter())
             .all(|(&cu, &b)| cu == b as u16)
+}
+
+fn starts_with_ascii_u16_folded(units: &[u16], ascii: &[u8]) -> bool {
+    units.len() >= ascii.len()
+        && units
+            .iter()
+            .zip(ascii.iter())
+            .all(|(&cu, &b)| nt_upcase_unit(cu) == b as u16)
 }
 
 #[cfg(test)]
@@ -245,6 +312,47 @@ mod tests {
                 .unwrap();
         assert_eq!(
             classify_named_pipe_for_box(&empty_suffix, &box_a),
+            PipeAction::DenyHostAgent
+        );
+    }
+
+    #[test]
+    fn isolates_mailslots_and_blocks_root_or_cross_box() {
+        let box_a = [0xAAu8; 16];
+        let box_b = [0xBBu8; 16];
+        let u16s = |s: &str| -> Vec<u16> { s.encode_utf16().collect() };
+
+        assert_eq!(
+            classify_mailslot_path(&u16s(r"\DEVICE\NAMEDPIPE\FOO"), box_a),
+            PipeAction::NotANamedPipe
+        );
+        assert_eq!(
+            classify_mailslot_path(&u16s(r"\DEVICE\MAILSLOT2\FOO"), box_a),
+            PipeAction::NotANamedPipe
+        );
+        assert_eq!(
+            classify_mailslot_path(&u16s(r"\DEVICE\MAILSLOT"), box_a),
+            PipeAction::DenyHostAgent
+        );
+
+        let PipeAction::Reparse(reparsed) =
+            classify_mailslot_path(&u16s(r"\DEVICE\MAILSLOT\NET\NETLOGON"), box_a)
+        else {
+            panic!("expected reparse for app mailslot");
+        };
+        assert_eq!(
+            classify_mailslot_path(&reparsed, box_a),
+            PipeAction::PassThrough
+        );
+        assert_eq!(
+            classify_mailslot_path(&reparsed, box_b),
+            PipeAction::DenyHostAgent
+        );
+        assert_eq!(
+            classify_mailslot_path(
+                &u16s(r"\DEVICE\MAILSLOT\HOLT.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA."),
+                box_a
+            ),
             PipeAction::DenyHostAgent
         );
     }

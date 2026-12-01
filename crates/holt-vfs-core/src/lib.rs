@@ -7,7 +7,9 @@
 extern crate alloc;
 
 pub mod delta;
+#[cfg(any(test, feature = "oracle"))]
 pub mod memfs;
+#[cfg(any(test, feature = "oracle"))]
 pub mod overlay;
 pub mod path;
 pub mod pipe;
@@ -17,15 +19,19 @@ pub mod trie;
 pub mod upcase;
 
 pub use delta::{
-    BoxOverlayIndex, DeltaPathMatch, canonical_nt_utf16, classify_delta_path, delta_ancestor_dirs,
-    map_base_to_delta,
+    BoxOverlayIndex, DeltaPathMatch, RegValueTombstones, canonical_nt_utf16, classify_delta_path,
+    delta_ancestor_dirs, map_base_to_delta,
 };
-
 pub use holt_abi::MountMode;
+#[cfg(any(test, feature = "oracle"))]
 pub use memfs::{FsEntry, ListedEntry, MemFs, VfsError};
+#[cfg(any(test, feature = "oracle"))]
 pub use overlay::OverlayVfs;
 pub use path::{CanonicalNtPath, PathError};
-pub use pipe::{PipeAction, PipeDecision, classify_named_pipe, classify_named_pipe_for_box};
+pub use pipe::{
+    PipeAction, PipeDecision, classify_mailslot_path, classify_named_pipe,
+    classify_named_pipe_for_box,
+};
 pub use query_dir::{
     DirEntry, DirEnumCursor, DirInfoClass, PackResult, QueryDirError, pack_dir_buffer,
     parse_dir_buffer,
@@ -36,4 +42,6 @@ pub use reg::{
     normalize_reg_path, reg_ancestor_keys,
 };
 pub use trie::{MountResolution, RadixTrie, RadixTrieBuilder};
-pub use upcase::{cmp_ignore_case, eq_ignore_case, fold_str, fold_utf16, nt_upcase_unit};
+pub use upcase::{
+    cmp_ignore_case, eq_ignore_case, fold_str, fold_utf16, nt_upcase_unit, try_fold_utf16,
+};

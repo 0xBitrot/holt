@@ -7,8 +7,15 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+oracle = []
+
 [dependencies]
 holt-abi.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+
+[[test]]
+name = "vfs_oracle"
+required-features = ["oracle"]

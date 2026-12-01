@@ -45,6 +45,16 @@ pub fn nt_upcase_unit(cu: u16) -> u16 {
     mapped_u16
 }
 
+/// Fallibly folds a slice of UTF-16 code units into a newly allocated vector.
+pub fn try_fold_utf16(input: &[u16]) -> Option<Vec<u16>> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(input.len()).ok()?;
+    for &cu in input {
+        out.push(nt_upcase_unit(cu));
+    }
+    Some(out)
+}
+
 /// Folds a slice of UTF-16 code units into a newly allocated vector.
 pub fn fold_utf16(input: &[u16]) -> Vec<u16> {
     let mut out = Vec::with_capacity(input.len());
