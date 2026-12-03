@@ -33,6 +33,9 @@ pub const USAGE_GD_GAMEPAD: u16 = 0x0005;
 pub const USAGE_GD_KEYBOARD: u16 = 0x0006;
 /// Generic Desktop usage: Keypad.
 pub const USAGE_GD_KEYPAD: u16 = 0x0007;
+/// Generic Desktop usage range: System Control / Power / Sleep / Wake (`0x0080..=0x008E`).
+pub const USAGE_GD_SYSTEM_CONTROL_START: u16 = 0x0080;
+pub const USAGE_GD_SYSTEM_CONTROL_END: u16 = 0x008E;
 
 /// USB or Bluetooth Vendor/Product identifier pair.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -180,6 +183,7 @@ pub enum DenyReason {
     ContainsKeyboard,
     ContainsMouse,
     ContainsFido2,
+    ContainsSystemControl,
     NotAGameController,
 }
 
@@ -406,24 +410,35 @@ pub fn classify_descriptor(descriptor: &[u8], device_id: Option<DeviceId>) -> Cl
         return Classification::Deny(DenyReason::MalformedDescriptor);
     }
 
-    // Reject unconditionally if any forbidden usage appeared anywhere.
-    if let Some(reason) = blocked {
-        return Classification::Deny(reason);
+    if let Some(decision) = finalize_classification(blocked, saw_gamepad, saw_joystick, device_id) {
+        return decision;
     }
 
+    Classification::Deny(DenyReason::NotAGameController)
+}
+
+fn finalize_classification(
+    blocked: Option<DenyReason>,
+    saw_gamepad: bool,
+    saw_joystick: bool,
+    device_id: Option<DeviceId>,
+) -> Option<Classification> {
+    // Reject unconditionally if any forbidden usage appeared anywhere.
+    if let Some(reason) = blocked {
+        return Some(Classification::Deny(reason));
+    }
     if saw_gamepad {
-        return Classification::Allow(AllowReason::GenericDesktopGamepad);
+        return Some(Classification::Allow(AllowReason::GenericDesktopGamepad));
     }
     if saw_joystick {
-        return Classification::Allow(AllowReason::GenericDesktopJoystick);
+        return Some(Classification::Allow(AllowReason::GenericDesktopJoystick));
     }
     if let Some(id) = device_id
         && is_known_controller(id)
     {
-        return Classification::Allow(AllowReason::KnownControllerVidPid);
+        return Some(Classification::Allow(AllowReason::KnownControllerVidPid));
     }
-
-    Classification::Deny(DenyReason::NotAGameController)
+    None
 }
 
 fn unpack_usage(current_page: u16, data_len: usize, value: u32) -> (u16, u16) {
@@ -447,30 +462,130 @@ fn record_page_block(page: u16, blocked: &mut Option<DenyReason>) {
     }
 }
 
+/// Parsed capability usage entry extracted from Windows `HidP_*` metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParsedUsageEntry {
+    pub usage_page: u16,
+    pub link_usage_page: u16,
+    pub link_usage: u16,
+    pub usage_min: u16,
+    pub usage_max: u16,
+}
+
+/// Classifies a HID device from kernel-parsed top-level caps, link collection
+/// nodes `(usage_page, usage)`, and Input/Output/Feature capability entries.
+///
+/// Rejects any device exposing Keyboard, Keypad, Mouse, System Control, or
+/// FIDO2 usages in any top-level or nested collection.
+pub fn classify_parsed_collections(
+    top_usage_page: u16,
+    top_usage: u16,
+    link_nodes: &[(u16, u16)],
+    entries: &[ParsedUsageEntry],
+    device_id: Option<DeviceId>,
+) -> Classification {
+    let mut blocked: Option<DenyReason> = None;
+    let mut saw_joystick = false;
+    let mut saw_gamepad = false;
+
+    fn check_pair(
+        page: u16,
+        usage: u16,
+        saw_joystick: &mut bool,
+        saw_gamepad: &mut bool,
+        blocked: &mut Option<DenyReason>,
+    ) {
+        let mut local = LocalState::default();
+        classify_single_usage(page, usage, &mut local, blocked);
+        *saw_joystick |= local.saw_joystick_usage;
+        *saw_gamepad |= local.saw_gamepad_usage;
+    }
+
+    check_pair(
+        top_usage_page,
+        top_usage,
+        &mut saw_joystick,
+        &mut saw_gamepad,
+        &mut blocked,
+    );
+    for &(page, usage) in link_nodes {
+        check_pair(
+            page,
+            usage,
+            &mut saw_joystick,
+            &mut saw_gamepad,
+            &mut blocked,
+        );
+    }
+    for entry in entries {
+        check_pair(
+            entry.link_usage_page,
+            entry.link_usage,
+            &mut saw_joystick,
+            &mut saw_gamepad,
+            &mut blocked,
+        );
+        if entry.usage_min <= entry.usage_max {
+            let mut local = LocalState {
+                usage_min: Some((entry.usage_page, entry.usage_min)),
+                usage_max: Some((entry.usage_page, entry.usage_max)),
+                ..LocalState::default()
+            };
+            if let Err(err) = classify_local_range(&mut local, &mut blocked) {
+                return Classification::Deny(err);
+            }
+            saw_joystick |= local.saw_joystick_usage;
+            saw_gamepad |= local.saw_gamepad_usage;
+        } else {
+            return Classification::Deny(DenyReason::MalformedDescriptor);
+        }
+    }
+
+    finalize_classification(blocked, saw_gamepad, saw_joystick, device_id)
+        .unwrap_or(Classification::Deny(DenyReason::NotAGameController))
+}
+
+fn classify_usage_range(
+    page: u16,
+    min_u: u16,
+    max_u: u16,
+    local: &mut LocalState,
+    blocked: &mut Option<DenyReason>,
+) {
+    record_page_block(page, blocked);
+    if page != PAGE_GENERIC_DESKTOP {
+        return;
+    }
+    if min_u <= USAGE_GD_MOUSE && USAGE_GD_MOUSE <= max_u && blocked.is_none() {
+        *blocked = Some(DenyReason::ContainsMouse);
+    }
+    if ((min_u <= USAGE_GD_KEYBOARD && USAGE_GD_KEYBOARD <= max_u)
+        || (min_u <= USAGE_GD_KEYPAD && USAGE_GD_KEYPAD <= max_u))
+        && blocked.is_none()
+    {
+        *blocked = Some(DenyReason::ContainsKeyboard);
+    }
+    if min_u <= USAGE_GD_SYSTEM_CONTROL_END
+        && max_u >= USAGE_GD_SYSTEM_CONTROL_START
+        && blocked.is_none()
+    {
+        *blocked = Some(DenyReason::ContainsSystemControl);
+    }
+    if min_u <= USAGE_GD_JOYSTICK && USAGE_GD_JOYSTICK <= max_u {
+        local.saw_joystick_usage = true;
+    }
+    if min_u <= USAGE_GD_GAMEPAD && USAGE_GD_GAMEPAD <= max_u {
+        local.saw_gamepad_usage = true;
+    }
+}
+
 fn classify_single_usage(
     page: u16,
     usage: u16,
     local: &mut LocalState,
     blocked: &mut Option<DenyReason>,
 ) {
-    record_page_block(page, blocked);
-    if page == PAGE_GENERIC_DESKTOP {
-        match usage {
-            USAGE_GD_MOUSE => {
-                if blocked.is_none() {
-                    *blocked = Some(DenyReason::ContainsMouse);
-                }
-            }
-            USAGE_GD_KEYBOARD | USAGE_GD_KEYPAD => {
-                if blocked.is_none() {
-                    *blocked = Some(DenyReason::ContainsKeyboard);
-                }
-            }
-            USAGE_GD_JOYSTICK => local.saw_joystick_usage = true,
-            USAGE_GD_GAMEPAD => local.saw_gamepad_usage = true,
-            _ => {}
-        }
-    }
+    classify_usage_range(page, usage, usage, local, blocked);
 }
 
 fn classify_local_range(
@@ -483,24 +598,7 @@ fn classify_local_range(
             if min_page != max_page || min_u > max_u {
                 return Err(DenyReason::MalformedDescriptor);
             }
-            record_page_block(min_page, blocked);
-            if min_page == PAGE_GENERIC_DESKTOP {
-                if min_u <= USAGE_GD_MOUSE && USAGE_GD_MOUSE <= max_u && blocked.is_none() {
-                    *blocked = Some(DenyReason::ContainsMouse);
-                }
-                if ((min_u <= USAGE_GD_KEYBOARD && USAGE_GD_KEYBOARD <= max_u)
-                    || (min_u <= USAGE_GD_KEYPAD && USAGE_GD_KEYPAD <= max_u))
-                    && blocked.is_none()
-                {
-                    *blocked = Some(DenyReason::ContainsKeyboard);
-                }
-                if min_u <= USAGE_GD_JOYSTICK && USAGE_GD_JOYSTICK <= max_u {
-                    local.saw_joystick_usage = true;
-                }
-                if min_u <= USAGE_GD_GAMEPAD && USAGE_GD_GAMEPAD <= max_u {
-                    local.saw_gamepad_usage = true;
-                }
-            }
+            classify_usage_range(min_page, min_u, max_u, local, blocked);
             Ok(())
         }
         _ => Err(DenyReason::MalformedDescriptor),
@@ -659,6 +757,62 @@ mod tests {
         assert_eq!(
             classify_descriptor(range_mouse, None),
             Classification::Deny(DenyReason::ContainsMouse)
+        );
+    }
+
+    #[test]
+    fn parsed_collections_block_hidden_subcollection_spoofs() {
+        let clean = [ParsedUsageEntry {
+            usage_page: 0x0009,
+            link_usage_page: PAGE_GENERIC_DESKTOP,
+            link_usage: USAGE_GD_GAMEPAD,
+            usage_min: 1,
+            usage_max: 16,
+        }];
+        assert_eq!(
+            classify_parsed_collections(
+                PAGE_GENERIC_DESKTOP,
+                USAGE_GD_GAMEPAD,
+                &[(PAGE_GENERIC_DESKTOP, USAGE_GD_GAMEPAD)],
+                &clean,
+                None,
+            ),
+            Classification::Allow(AllowReason::GenericDesktopGamepad)
+        );
+
+        let sys_ctrl = [ParsedUsageEntry {
+            usage_page: PAGE_GENERIC_DESKTOP,
+            link_usage_page: PAGE_GENERIC_DESKTOP,
+            link_usage: USAGE_GD_GAMEPAD,
+            usage_min: 0x0081,
+            usage_max: 0x0081,
+        }];
+        assert_eq!(
+            classify_parsed_collections(
+                PAGE_GENERIC_DESKTOP,
+                USAGE_GD_GAMEPAD,
+                &[(PAGE_GENERIC_DESKTOP, USAGE_GD_GAMEPAD)],
+                &sys_ctrl,
+                None,
+            ),
+            Classification::Deny(DenyReason::ContainsSystemControl)
+        );
+
+        assert_eq!(
+            classify_parsed_collections(
+                PAGE_GENERIC_DESKTOP,
+                USAGE_GD_GAMEPAD,
+                &[
+                    (PAGE_GENERIC_DESKTOP, USAGE_GD_GAMEPAD),
+                    (PAGE_FIDO_ALLIANCE, 0x0001),
+                ],
+                &clean,
+                Some(DeviceId {
+                    vid: 0x045E,
+                    pid: 0x02EA,
+                }),
+            ),
+            Classification::Deny(DenyReason::ContainsFido2)
         );
     }
 }
