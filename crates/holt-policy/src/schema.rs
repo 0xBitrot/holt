@@ -23,6 +23,9 @@ pub enum PolicyError {
     BroadDirectoryDenied(String),
     SensitiveDirectoryDenied(String),
     AbiCompile(AbiError),
+    UnsupportedTier(&'static str),
+    UnsupportedToken(&'static str),
+    InvalidLimit(&'static str),
 }
 
 impl fmt::Display for PolicyError {
@@ -57,6 +60,15 @@ impl fmt::Display for PolicyError {
                 )
             }
             Self::AbiCompile(e) => write!(f, "failed to compile binary policy blob: {e:?}"),
+            Self::UnsupportedTier(t) => write!(
+                f,
+                "tier \"{t}\" cannot be launched yet; use \"native\" or \"secure-desktop\""
+            ),
+            Self::UnsupportedToken(t) => write!(
+                f,
+                "token \"{t}\" cannot be launched yet; use \"restricted-low\""
+            ),
+            Self::InvalidLimit(msg) => write!(f, "invalid resource limit: {msg}"),
         }
     }
 }
@@ -71,6 +83,17 @@ pub enum ProfileTier {
     Native,
     SecureDesktop,
     Microvm,
+}
+
+impl ProfileTier {
+    /// Fails for tiers that have no launch backend, so a profile never
+    /// silently runs under a weaker tier than it declares.
+    pub fn ensure_launchable(self) -> Result<(), PolicyError> {
+        match self {
+            Self::Native | Self::SecureDesktop => Ok(()),
+            Self::Microvm => Err(PolicyError::UnsupportedTier("microvm")),
+        }
+    }
 }
 
 impl From<ProfileTier> for TierMode {
@@ -110,6 +133,56 @@ pub enum TokenModel {
     #[default]
     RestrictedLow,
     Appcontainer,
+}
+
+impl TokenModel {
+    /// Returns `Ok(())` for every token model with a supported launch backend.
+    pub fn ensure_launchable(self) -> Result<(), PolicyError> {
+        match self {
+            Self::RestrictedLow | Self::Appcontainer => Ok(()),
+        }
+    }
+}
+
+/// Optional Job Object resource quotas declared in `[limits]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceLimits {
+    #[serde(default)]
+    pub memory_limit_mb: Option<u64>,
+    #[serde(default)]
+    pub max_processes: Option<u32>,
+    #[serde(default)]
+    pub cpu_rate_percent: Option<u32>,
+}
+
+impl ResourceLimits {
+    pub fn validate(self) -> Result<(), PolicyError> {
+        if self.memory_limit_mb == Some(0) {
+            return Err(PolicyError::InvalidLimit("memory_limit_mb must be > 0"));
+        }
+        if self.max_processes == Some(0) {
+            return Err(PolicyError::InvalidLimit("max_processes must be > 0"));
+        }
+        if let Some(pct) = self.cpu_rate_percent
+            && !(1..=100).contains(&pct)
+        {
+            return Err(PolicyError::InvalidLimit(
+                "cpu_rate_percent must be between 1 and 100",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Optional process mitigation toggles declared in `[mitigations]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MitigationPolicy {
+    #[serde(default)]
+    pub disable_win32k_syscalls: bool,
+    #[serde(default)]
+    pub disallow_dynamic_code: bool,
 }
 
 /// Mount mode parsed from a TOML profile entry.
@@ -182,6 +255,10 @@ pub struct Profile {
     pub mounts: Vec<MountRule>,
     #[serde(default)]
     pub hid: HidConfig,
+    #[serde(default)]
+    pub limits: ResourceLimits,
+    #[serde(default)]
+    pub mitigations: MitigationPolicy,
 }
 
 impl Profile {
@@ -192,6 +269,7 @@ impl Profile {
         if profile.name.trim().is_empty() {
             return Err(PolicyError::EmptyProfileName);
         }
+        profile.limits.validate()?;
         Ok(profile)
     }
 }

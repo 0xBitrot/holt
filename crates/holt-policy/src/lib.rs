@@ -14,8 +14,8 @@ use holt_abi::{
 use holt_vfs_core::{CanonicalNtPath, RadixTrie, RadixTrieBuilder};
 
 pub use schema::{
-    HidConfig, MountRule, PolicyError, Profile, ProfileMountMode, ProfileNetwork, ProfileTier,
-    TokenModel,
+    HidConfig, MitigationPolicy, MountRule, PolicyError, Profile, ProfileMountMode, ProfileNetwork,
+    ProfileTier, ResourceLimits, TokenModel,
 };
 pub use validate::{
     ExpansionContext, expand_variables, resolve_policy_path, validate_direct_rw_target,
@@ -29,6 +29,8 @@ pub struct CompiledPolicy {
     pub network: NetworkMode,
     pub token: TokenModel,
     pub allow_gamepads: bool,
+    pub limits: ResourceLimits,
+    pub mitigations: MitigationPolicy,
     pub trie: RadixTrie,
     pub resolved_save_paths: Vec<CanonicalNtPath>,
 }
@@ -128,6 +130,8 @@ pub fn compile_profile(
         network: profile.network.into(),
         token: profile.token,
         allow_gamepads: profile.hid.allow_gamepads,
+        limits: profile.limits,
+        mitigations: profile.mitigations,
         trie,
         resolved_save_paths,
     })
@@ -257,6 +261,68 @@ mod tests {
                 compile_profile(&p, &ctx()).is_err(),
                 "expected error for {label}: {raw}"
             );
+        }
+    }
+
+    #[test]
+    fn only_tiers_and_tokens_with_a_backend_are_launchable() {
+        for (tier, launchable) in [
+            ("native", true),
+            ("secure-desktop", true),
+            ("microvm", false),
+        ] {
+            let p = Profile::from_toml(&format!("name = 't'\ntier = '{tier}'\n")).unwrap();
+            assert_eq!(
+                p.tier.ensure_launchable().is_ok(),
+                launchable,
+                "tier {tier}"
+            );
+        }
+
+        for (token, launchable) in [("restricted-low", true), ("appcontainer", true)] {
+            let p = Profile::from_toml(&format!("name = 't'\ntoken = '{token}'\n")).unwrap();
+            assert_eq!(
+                p.token.ensure_launchable().is_ok(),
+                launchable,
+                "token {token}"
+            );
+        }
+    }
+
+    #[test]
+    fn validates_limits_and_mitigations() {
+        let ok_toml = r#"
+            name = "worker"
+            token = "appcontainer"
+
+            [limits]
+            memory_limit_mb = 512
+            max_processes = 4
+            cpu_rate_percent = 50
+
+            [mitigations]
+            disable_win32k_syscalls = true
+            disallow_dynamic_code = true
+        "#;
+        let p = Profile::from_toml(ok_toml).unwrap();
+        assert_eq!(p.limits.memory_limit_mb, Some(512));
+        assert_eq!(p.limits.max_processes, Some(4));
+        assert_eq!(p.limits.cpu_rate_percent, Some(50));
+        assert!(p.mitigations.disable_win32k_syscalls);
+        assert!(p.mitigations.disallow_dynamic_code);
+
+        let compiled = compile_profile(&p, &ctx()).unwrap();
+        assert_eq!(compiled.limits, p.limits);
+        assert_eq!(compiled.mitigations, p.mitigations);
+
+        for bad in [
+            "[limits]\nmemory_limit_mb = 0\n",
+            "[limits]\nmax_processes = 0\n",
+            "[limits]\ncpu_rate_percent = 0\n",
+            "[limits]\ncpu_rate_percent = 101\n",
+        ] {
+            let err = Profile::from_toml(&format!("name = 'bad'\n{bad}")).unwrap_err();
+            assert!(matches!(err, PolicyError::InvalidLimit(_)), "{bad}: {err}");
         }
     }
 }
