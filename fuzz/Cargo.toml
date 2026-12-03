@@ -40,3 +40,24 @@ path = "fuzz_targets/fuzz_abi_decode.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_meta_log"
+path = "fuzz_targets/fuzz_meta_log.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_reg_merge"
+path = "fuzz_targets/fuzz_reg_merge.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_sparse_cow"
+path = "fuzz_targets/fuzz_sparse_cow.rs"
+test = false
+doc = false
+bench = false

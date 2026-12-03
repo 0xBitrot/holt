@@ -16,6 +16,7 @@ pub mod path;
 pub mod pipe;
 pub mod query_dir;
 pub mod reg;
+pub mod reg_merge;
 pub mod sparse_cow;
 pub mod trie;
 pub mod upcase;
@@ -24,6 +25,7 @@ pub use delta::{
     BoxOverlayIndex, DeltaPathMatch, RegValueTombstones, canonical_nt_utf16, classify_delta_path,
     delta_ancestor_dirs, map_base_to_delta,
 };
+
 pub use holt_abi::MountMode;
 #[cfg(any(test, feature = "oracle"))]
 pub use memfs::{FsEntry, ListedEntry, MemFs, VfsError};
@@ -46,6 +48,10 @@ pub use reg::{
     REG_KEY_ALL_ACCESS, REG_KEY_READ, RegDecision, RegOverlayMatch, box_reg_root_upper,
     classify_reg_overlay, classify_registry_path, map_reg_to_overlay, normalize_reg_granted_access,
     normalize_reg_path, reg_ancestor_keys,
+};
+pub use reg_merge::{
+    FormatBufferError, KeyInfoClass, KeyValueInfoClass, RegKeyEntry, RegValueEntry,
+    format_key_info, format_value_info, merge_subkeys, merge_values,
 };
 pub use sparse_cow::{
     BlockSource, ReadSegment, SPARSE_BLOCK_BYTES, SPARSE_COW_THRESHOLD, SparseBitmap,
