@@ -18,7 +18,8 @@ fuzz_target!(|data: &[u8]| {
     if PolicyBlobView::parse(data).is_ok() {
         let trie = RadixTrie::from_blob(data.to_vec())
             .expect("validated policy blob must construct RadixTrie");
-        let probe = CanonicalNtPath::parse_str(r"\Device\HarddiskVolume3\Windows\System32").unwrap();
+        let probe =
+            CanonicalNtPath::parse_str(r"\Device\HarddiskVolume3\Windows\System32").unwrap();
         let _ = trie.lookup(&probe);
     }
 });

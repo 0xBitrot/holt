@@ -206,8 +206,7 @@ pub struct PolicyBlobView<'a> {
 }
 
 impl<'a> PolicyBlobView<'a> {
-    /// Parses and structurally validates a compiled binary mount policy blob.
-    pub fn parse(buf: &'a [u8]) -> Result<Self, AbiError> {
+    fn parse_layout(buf: &'a [u8]) -> Result<Self, AbiError> {
         if buf.len() > MAX_MESSAGE_BYTES {
             return Err(AbiError::BufferTooLarge);
         }
@@ -250,12 +249,24 @@ impl<'a> PolicyBlobView<'a> {
             return Err(AbiError::TrailingBytes);
         }
 
-        let view = Self {
+        Ok(Self {
             header,
             nodes_bytes: &buf[nodes_start..edges_start],
             edges_bytes: &buf[edges_start..pool_start],
             segment_pool_bytes: &buf[pool_start..total_len],
-        };
+        })
+    }
+
+    /// Creates a zero-copy view over a policy blob whose topology and UTF-16
+    /// segments were already validated by [`Self::parse`] (O(1) header/bounds check).
+    pub fn parse_trusted(buf: &'a [u8]) -> Option<Self> {
+        Self::parse_layout(buf).ok()
+    }
+
+    /// Parses and structurally validates a compiled binary mount policy blob.
+    pub fn parse(buf: &'a [u8]) -> Result<Self, AbiError> {
+        let view = Self::parse_layout(buf)?;
+        let header = view.header;
 
         let mut edge_cursor: u32 = 0;
         for node_idx in 0..header.node_count {

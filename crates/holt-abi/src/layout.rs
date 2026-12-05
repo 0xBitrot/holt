@@ -19,18 +19,19 @@ const _: () = {
     assert!(offset_of!(MessageHeader, reserved) == 20);
     assert!(offset_of!(MessageHeader, seq_id) == 24);
 
-    assert!(size_of::<RegisterBoxHeader>() == 48);
+    assert!(size_of::<RegisterBoxHeader>() == 56);
     assert!(align_of::<RegisterBoxHeader>() == 8);
     assert!(offset_of!(RegisterBoxHeader, box_id) == 0);
     assert!(offset_of!(RegisterBoxHeader, creation_time) == 16);
-    assert!(offset_of!(RegisterBoxHeader, root_pid) == 24);
-    assert!(offset_of!(RegisterBoxHeader, root_tid) == 28);
-    assert!(offset_of!(RegisterBoxHeader, box_root_utf16_len) == 32);
-    assert!(offset_of!(RegisterBoxHeader, policy_blob_len) == 36);
-    assert!(offset_of!(RegisterBoxHeader, flags) == 40);
-    assert!(offset_of!(RegisterBoxHeader, network_mode) == 44);
-    assert!(offset_of!(RegisterBoxHeader, tier_mode) == 45);
-    assert!(offset_of!(RegisterBoxHeader, reserved) == 46);
+    assert!(offset_of!(RegisterBoxHeader, hive_root_handle) == 24);
+    assert!(offset_of!(RegisterBoxHeader, root_pid) == 32);
+    assert!(offset_of!(RegisterBoxHeader, root_tid) == 36);
+    assert!(offset_of!(RegisterBoxHeader, box_root_utf16_len) == 40);
+    assert!(offset_of!(RegisterBoxHeader, policy_blob_len) == 44);
+    assert!(offset_of!(RegisterBoxHeader, flags) == 48);
+    assert!(offset_of!(RegisterBoxHeader, network_mode) == 52);
+    assert!(offset_of!(RegisterBoxHeader, tier_mode) == 53);
+    assert!(offset_of!(RegisterBoxHeader, reserved) == 54);
 
     assert!(size_of::<UnregisterBoxPayload>() == 24);
     assert!(align_of::<UnregisterBoxPayload>() == 4);

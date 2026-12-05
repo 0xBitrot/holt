@@ -161,6 +161,7 @@ mod tests {
         let reg = RegisterBoxHeader {
             box_id: [0xAB; 16],
             creation_time: 133_000_000_000_000_000,
+            hive_root_handle: 0x1234,
             root_pid: 1234,
             root_tid: 5678,
             box_root_utf16_len: (root_bytes.len() / 2) as u32,
@@ -308,5 +309,19 @@ mod tests {
             PolicyBlobView::parse(&bad).unwrap_err(),
             AbiError::UnsortedPolicyEdges
         );
+    }
+
+    #[test]
+    fn parse_trusted_matches_full_parse_for_valid_blobs() {
+        let blob = sample_policy_blob();
+        let full = PolicyBlobView::parse(&blob).unwrap();
+        let trusted = PolicyBlobView::parse_trusted(&blob).unwrap();
+        assert_eq!(trusted.header(), full.header());
+        let seg: Vec<u16> = "DEVICE".encode_utf16().collect();
+        assert_eq!(
+            trusted.find_child(trusted.node(0).unwrap(), &seg).unwrap(),
+            Some(1)
+        );
+        assert!(PolicyBlobView::parse_trusted(&blob[..blob.len() - 1]).is_none());
     }
 }

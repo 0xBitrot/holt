@@ -97,6 +97,7 @@ impl MessageHeader {
 pub struct RegisterBoxHeader {
     pub box_id: [u8; 16],
     pub creation_time: u64,
+    pub hive_root_handle: u64,
     pub root_pid: u32,
     pub root_tid: u32,
     pub box_root_utf16_len: u32,
@@ -116,14 +117,15 @@ impl RegisterBoxHeader {
         }
         out[0..16].copy_from_slice(&self.box_id);
         put_u64(out, 16, self.creation_time);
-        put_u32(out, 24, self.root_pid);
-        put_u32(out, 28, self.root_tid);
-        put_u32(out, 32, self.box_root_utf16_len);
-        put_u32(out, 36, self.policy_blob_len);
-        put_u32(out, 40, self.flags);
-        out[44] = self.network_mode;
-        out[45] = self.tier_mode;
-        out[46..48].copy_from_slice(&self.reserved);
+        put_u64(out, 24, self.hive_root_handle);
+        put_u32(out, 32, self.root_pid);
+        put_u32(out, 36, self.root_tid);
+        put_u32(out, 40, self.box_root_utf16_len);
+        put_u32(out, 44, self.policy_blob_len);
+        put_u32(out, 48, self.flags);
+        out[52] = self.network_mode;
+        out[53] = self.tier_mode;
+        out[54..56].copy_from_slice(&self.reserved);
         Ok(Self::SIZE)
     }
 
@@ -134,25 +136,27 @@ impl RegisterBoxHeader {
         let mut box_id = [0u8; 16];
         box_id.copy_from_slice(&buf[0..16]);
         let creation_time = get_u64(buf, 16)?;
-        let root_pid = get_u32(buf, 24)?;
-        let root_tid = get_u32(buf, 28)?;
-        let box_root_utf16_len = get_u32(buf, 32)?;
-        let policy_blob_len = get_u32(buf, 36)?;
-        let flags = get_u32(buf, 40)?;
+        let hive_root_handle = get_u64(buf, 24)?;
+        let root_pid = get_u32(buf, 32)?;
+        let root_tid = get_u32(buf, 36)?;
+        let box_root_utf16_len = get_u32(buf, 40)?;
+        let policy_blob_len = get_u32(buf, 44)?;
+        let flags = get_u32(buf, 48)?;
         if flags != 0 {
             return Err(AbiError::UnknownFlags(flags));
         }
-        let network_mode = buf[44];
+        let network_mode = buf[52];
         let _ = NetworkMode::from_u8(network_mode)?;
-        let tier_mode = buf[45];
+        let tier_mode = buf[53];
         let _ = TierMode::from_u8(tier_mode)?;
-        let reserved = [buf[46], buf[47]];
+        let reserved = [buf[54], buf[55]];
         if reserved != [0, 0] {
             return Err(AbiError::NonZeroReserved);
         }
         Ok(Self {
             box_id,
             creation_time,
+            hive_root_handle,
             root_pid,
             root_tid,
             box_root_utf16_len,
