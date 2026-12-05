@@ -57,5 +57,7 @@ ServiceName         = "holt"
 DiskId1             = "Holt Driver Installation Media"
 DefaultInstance     = "Holt Instance"
 Instance1.Name      = "Holt Instance"
+; Development placeholder altitude in FSFilter Virtualization (130000-139999).
+; Replace with an officially Microsoft-allocated altitude before production signing.
 Instance1.Altitude  = "135420"
 Instance1.Flags     = 0x0

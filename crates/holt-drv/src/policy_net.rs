@@ -91,6 +91,14 @@ pub const fn classify_listen(mode: NetworkMode) -> NetDecision {
     }
 }
 
+/// Evaluates a local socket resource assignment (`bind`) under `mode`.
+pub const fn classify_resource_assignment(mode: NetworkMode) -> NetDecision {
+    match mode {
+        NetworkMode::Offline => NetDecision::Block,
+        NetworkMode::WanOnly | NetworkMode::Tunnel => NetDecision::Permit,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -166,6 +174,22 @@ mod tests {
         assert_eq!(
             classify_ipv6_connect(NetworkMode::WanOnly, fe80),
             NetDecision::Block
+        );
+    }
+
+    #[test]
+    fn offline_blocks_resource_assignment_while_wan_permits_ephemeral_binds() {
+        assert_eq!(
+            classify_resource_assignment(NetworkMode::Offline),
+            NetDecision::Block
+        );
+        assert_eq!(
+            classify_resource_assignment(NetworkMode::WanOnly),
+            NetDecision::Permit
+        );
+        assert_eq!(
+            classify_resource_assignment(NetworkMode::Tunnel),
+            NetDecision::Permit
         );
     }
 }
