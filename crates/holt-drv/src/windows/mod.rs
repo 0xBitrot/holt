@@ -9,10 +9,14 @@ mod cow;
 mod dir_enum;
 mod ffi;
 mod flt;
+mod flt_overlay;
+mod meta;
 mod ob_guard;
 mod port;
 mod process;
 mod reg;
+mod reg_enum;
+mod sparse;
 mod state;
 mod wfp;
 
@@ -24,10 +28,12 @@ use core::sync::atomic::{AtomicPtr, Ordering};
 
 use ffi::{
     ExAllocatePool2, ExFreePoolWithTag, FLT_CONTEXT_END, FLT_REGISTRATION_VERSION,
-    FLT_STREAMHANDLE_CONTEXT, FLTFL_REGISTRATION_SUPPORT_NPFS_MSFS, FltContextRegistration,
-    FltOperationRegistration, FltRegisterFilter, FltRegistration, FltStartFiltering,
-    FltUnregisterFilter, IRP_MJ_CREATE, IRP_MJ_CREATE_NAMED_PIPE, IRP_MJ_DIRECTORY_CONTROL,
-    IRP_MJ_OPERATION_END, IRP_MJ_SET_INFORMATION, NtStatus, POOL_FLAG_NON_PAGED, POOL_TAG,
+    FLT_STREAM_CONTEXT, FLT_STREAMHANDLE_CONTEXT, FLTFL_REGISTRATION_SUPPORT_NPFS_MSFS,
+    FltContextRegistration, FltOperationRegistration, FltRegisterFilter, FltRegistration,
+    FltStartFiltering, FltUnregisterFilter, IRP_MJ_ACQUIRE_FOR_SECTION_SYNCHRONIZATION,
+    IRP_MJ_CLEANUP, IRP_MJ_CREATE, IRP_MJ_CREATE_MAILSLOT, IRP_MJ_CREATE_NAMED_PIPE,
+    IRP_MJ_DIRECTORY_CONTROL, IRP_MJ_FILE_SYSTEM_CONTROL, IRP_MJ_OPERATION_END, IRP_MJ_READ,
+    IRP_MJ_SET_INFORMATION, IRP_MJ_WRITE, NtStatus, POOL_FLAG_NON_PAGED, POOL_TAG,
     STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER, STATUS_SUCCESS,
 };
 use state::BOX_TABLE;
@@ -84,13 +90,25 @@ struct DriverState {
 
 static DRIVER_STATE: AtomicPtr<DriverState> = AtomicPtr::new(null_mut());
 
-static FLT_CONTEXTS: [FltContextRegistration; 2] = [
+static FLT_CONTEXTS: [FltContextRegistration; 3] = [
     FltContextRegistration {
         context_type: FLT_STREAMHANDLE_CONTEXT,
         flags: 0,
         _pad0: 0,
         context_cleanup_callback: Some(dir_enum::on_context_cleanup),
         size: size_of::<dir_enum::DirStreamHandleContext>(),
+        pool_tag: POOL_TAG,
+        _pad1: 0,
+        context_allocate_callback: null(),
+        context_free_callback: null(),
+        reserved1: null(),
+    },
+    FltContextRegistration {
+        context_type: FLT_STREAM_CONTEXT,
+        flags: 0,
+        _pad0: 0,
+        context_cleanup_callback: Some(flt::on_stream_context_cleanup),
+        size: size_of::<flt::DeltaStreamContext>(),
         pool_tag: POOL_TAG,
         _pad1: 0,
         context_allocate_callback: null(),
@@ -111,40 +129,82 @@ static FLT_CONTEXTS: [FltContextRegistration; 2] = [
     },
 ];
 
-static FLT_OPERATIONS: [FltOperationRegistration; 5] = [
+static FLT_OPERATIONS: [FltOperationRegistration; 11] = [
     FltOperationRegistration {
         major_function: IRP_MJ_CREATE,
         flags: 0,
         pre_operation: Some(flt::on_pre_create),
-        post_operation: null(),
+        post_operation: Some(flt::on_post_create),
         reserved1: null(),
     },
     FltOperationRegistration {
         major_function: IRP_MJ_CREATE_NAMED_PIPE,
         flags: 0,
         pre_operation: Some(flt::on_pre_create),
-        post_operation: null(),
+        post_operation: Some(flt::on_post_create),
+        reserved1: null(),
+    },
+    FltOperationRegistration {
+        major_function: IRP_MJ_CREATE_MAILSLOT,
+        flags: 0,
+        pre_operation: Some(flt::on_pre_create),
+        post_operation: Some(flt::on_post_create),
+        reserved1: null(),
+    },
+    FltOperationRegistration {
+        major_function: IRP_MJ_CLEANUP,
+        flags: 0,
+        pre_operation: Some(flt::on_pre_cleanup),
+        post_operation: Some(flt::on_post_cleanup),
         reserved1: null(),
     },
     FltOperationRegistration {
         major_function: IRP_MJ_SET_INFORMATION,
         flags: 0,
         pre_operation: Some(flt::on_pre_set_information),
-        post_operation: null(),
+        post_operation: Some(flt::on_post_set_information),
         reserved1: null(),
     },
     FltOperationRegistration {
         major_function: IRP_MJ_DIRECTORY_CONTROL,
         flags: 0,
         pre_operation: Some(dir_enum::on_pre_directory_control),
-        post_operation: null(),
+        post_operation: None,
+        reserved1: null(),
+    },
+    FltOperationRegistration {
+        major_function: IRP_MJ_FILE_SYSTEM_CONTROL,
+        flags: 0,
+        pre_operation: Some(flt::on_pre_fs_control),
+        post_operation: None,
+        reserved1: null(),
+    },
+    FltOperationRegistration {
+        major_function: IRP_MJ_READ,
+        flags: 0,
+        pre_operation: Some(sparse::on_pre_read),
+        post_operation: None,
+        reserved1: null(),
+    },
+    FltOperationRegistration {
+        major_function: IRP_MJ_WRITE,
+        flags: 0,
+        pre_operation: Some(sparse::on_pre_write),
+        post_operation: Some(sparse::on_post_write),
+        reserved1: null(),
+    },
+    FltOperationRegistration {
+        major_function: IRP_MJ_ACQUIRE_FOR_SECTION_SYNCHRONIZATION,
+        flags: 0,
+        pre_operation: Some(sparse::on_pre_acquire_section_sync),
+        post_operation: None,
         reserved1: null(),
     },
     FltOperationRegistration {
         major_function: IRP_MJ_OPERATION_END,
         flags: 0,
         pre_operation: None,
-        post_operation: null(),
+        post_operation: None,
         reserved1: null(),
     },
 ];
@@ -291,7 +351,14 @@ fn teardown_state(state_ptr: *mut DriverState) {
 ///
 /// # Safety
 /// Must only be called by `FltMgr` at `PASSIVE_LEVEL` during driver unload.
-unsafe extern "system" fn filter_unload(_flags: u32) -> NtStatus {
+unsafe extern "system" fn filter_unload(flags: u32) -> NtStatus {
+    // Sparse bitmaps are in memory only: refuse an optional unload rather than
+    // persist Delta files whose clean blocks never got copied from Base.
+    if (flags & ffi::FLTFL_FILTER_UNLOAD_MANDATORY) == 0
+        && BOX_TABLE.materialize_box_sparse(None).is_err()
+    {
+        return ffi::STATUS_FLT_DO_NOT_DETACH;
+    }
     let state_ptr = DRIVER_STATE.swap(null_mut(), Ordering::AcqRel);
     if !state_ptr.is_null() {
         teardown_state(state_ptr);

@@ -4,28 +4,30 @@
 //! before decoding via `holt-abi` to eliminate double-fetch TOCTOU bugs, and
 //! enforces anti-BYOVD process checks on `RegisterBox`.
 
-use alloc::vec;
+use alloc::alloc::{alloc, dealloc};
 use alloc::vec::Vec;
+use core::alloc::Layout;
 use core::ffi::c_void;
 use core::mem::size_of;
 use core::ptr::{null_mut, slice_from_raw_parts};
 
 use holt_abi::{
     DecodedMessage, HOLT_ABI_VERSION, MAX_MESSAGE_BYTES, MessageHeader, MessageKind, NetworkMode,
-    ReplyStatsPayload, ReplyStatusPayload, TierMode, decode_message,
+    ReplyStatsPayload, ReplyStatusPayload, decode_message,
 };
 
 use super::ffi::{
-    ACL_REVISION, FLT_PORT_ALL_ACCESS, FltCloseClientPort, FltCloseCommunicationPort,
-    FltCreateCommunicationPort, NtStatus, OBJ_CASE_INSENSITIVE, OBJ_KERNEL_HANDLE,
+    ACL_REVISION, CmKeyObjectType, FLT_PORT_ALL_ACCESS, FltCloseClientPort,
+    FltCloseCommunicationPort, FltCreateCommunicationPort, KERNEL_MODE, KEY_ALL_ACCESS, NtStatus,
+    OBJ_CASE_INSENSITIVE, OBJ_KERNEL_HANDLE, ObOpenObjectByPointer, ObReferenceObjectByHandle,
     ObfDereferenceObject, ObjectAttributes, PsGetProcessCreateTimeQuadPart, PsIsProtectedProcess,
     PsLookupProcessByProcessId, RtlAddAccessAllowedAce, RtlCreateAcl, RtlCreateSecurityDescriptor,
     RtlInitializeSid, RtlSetDaclSecurityDescriptor, RtlSubAuthoritySid,
     SECURITY_DESCRIPTOR_REVISION, STATUS_ACCESS_DENIED, STATUS_BUFFER_TOO_SMALL,
     STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER, STATUS_OBJECT_NAME_NOT_FOUND,
-    STATUS_SUCCESS, SidIdentifierAuthority, UnicodeString,
+    STATUS_SUCCESS, SidIdentifierAuthority, USER_MODE, UnicodeString,
 };
-use super::state::BOX_TABLE;
+use super::state::{BOX_TABLE, KernelHiveRoot, PoolArc};
 
 // `\HoltControlPort` in UTF-16.
 static PORT_NAME_UTF16: [u16; 16] = [
@@ -134,6 +136,12 @@ pub fn close(server_port: *mut c_void) {
     }
 }
 
+#[repr(C)]
+struct PortClientContext {
+    filter: *mut c_void,
+    client_port: *mut c_void,
+}
+
 /// # Safety
 /// Invoked by `FltMgr` at `PASSIVE_LEVEL` when a `SYSTEM` client connects.
 unsafe extern "system" fn on_connect(
@@ -144,16 +152,24 @@ unsafe extern "system" fn on_connect(
     connection_port_cookie: *mut *mut c_void,
 ) -> NtStatus {
     // Store `(filter, client_port)` in non-paged pool for clean close on disconnect.
-    let mut ctx: Vec<*mut c_void> = Vec::new();
-    if ctx.try_reserve_exact(2).is_err() {
+    // SAFETY: Non-zero-sized layout; returns null on pool exhaustion.
+    let ptr = unsafe { alloc(Layout::new::<PortClientContext>()) }.cast::<PortClientContext>();
+    if ptr.is_null() {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    ctx.push(server_port_cookie);
-    ctx.push(client_port);
-    let boxed = alloc::boxed::Box::new(ctx);
+    // SAFETY: `ptr` is uniquely owned and aligned for `PortClientContext`.
+    unsafe {
+        ptr.write(PortClientContext {
+            filter: server_port_cookie,
+            client_port,
+        });
+    }
     if !connection_port_cookie.is_null() {
         // SAFETY: `connection_port_cookie` is a valid kernel output pointer.
-        unsafe { *connection_port_cookie = alloc::boxed::Box::into_raw(boxed).cast() };
+        unsafe { *connection_port_cookie = ptr.cast() };
+    } else {
+        // SAFETY: Releases unused context if FltMgr provided no out-pointer.
+        unsafe { dealloc(ptr.cast(), Layout::new::<PortClientContext>()) };
     }
     STATUS_SUCCESS
 }
@@ -164,15 +180,16 @@ unsafe extern "system" fn on_disconnect(connection_cookie: *mut c_void) {
     if connection_cookie.is_null() {
         return;
     }
-    // SAFETY: `connection_cookie` was created via `Box::into_raw` in `on_connect`.
-    let ctx = unsafe { alloc::boxed::Box::from_raw(connection_cookie.cast::<Vec<*mut c_void>>()) };
-    if ctx.len() == 2 {
-        let filter = ctx[0];
-        let mut client_port = ctx[1];
-        if !filter.is_null() && !client_port.is_null() {
-            // SAFETY: Running at PASSIVE_LEVEL during port disconnect.
-            unsafe { FltCloseClientPort(filter, &mut client_port) };
-        }
+    let ptr = connection_cookie.cast::<PortClientContext>();
+    // SAFETY: `connection_cookie` was allocated with `Layout::new::<PortClientContext>()` in `on_connect`.
+    let mut ctx = unsafe {
+        let val = ptr.read();
+        dealloc(ptr.cast(), Layout::new::<PortClientContext>());
+        val
+    };
+    if !ctx.filter.is_null() && !ctx.client_port.is_null() {
+        // SAFETY: Running at PASSIVE_LEVEL during port disconnect.
+        unsafe { FltCloseClientPort(ctx.filter, &mut ctx.client_port) };
     }
 }
 
@@ -277,7 +294,7 @@ unsafe extern "system" fn on_message(
                     return_output_len,
                 );
             }
-            if reg.creation_time != 0 && actual_ctime != reg.creation_time {
+            if reg.creation_time == 0 || actual_ctime != reg.creation_time {
                 return write_status_reply(
                     header.seq_id,
                     STATUS_ACCESS_DENIED,
@@ -323,16 +340,107 @@ unsafe extern "system" fn on_message(
             }
             blob.extend_from_slice(&kbuf[blob_start..]);
 
+            let (meta_writer, fs_overlay, reg_overlay) =
+                match super::meta::open_and_replay(&box_root_upper) {
+                    Ok(v) => v,
+                    Err(st) => {
+                        return write_status_reply(
+                            header.seq_id,
+                            st,
+                            15,
+                            output_buffer,
+                            output_buffer_len,
+                            return_output_len,
+                        );
+                    }
+                };
+
+            let user_hive_handle = reg.hive_root_handle as usize as *mut c_void;
+            if user_hive_handle.is_null() {
+                return write_status_reply(
+                    header.seq_id,
+                    STATUS_INVALID_PARAMETER,
+                    16,
+                    output_buffer,
+                    output_buffer_len,
+                    return_output_len,
+                );
+            }
+            let mut key_obj: *mut c_void = null_mut();
+            // SAFETY: `CmKeyObjectType` is the kernel registry key object type; `USER_MODE`
+            // validates the handle against the calling `holt-svc` process handle table.
+            let ref_st = unsafe {
+                ObReferenceObjectByHandle(
+                    user_hive_handle,
+                    KEY_ALL_ACCESS,
+                    CmKeyObjectType,
+                    USER_MODE,
+                    &mut key_obj,
+                    null_mut(),
+                )
+            };
+            if ref_st < 0 || key_obj.is_null() {
+                return write_status_reply(
+                    header.seq_id,
+                    if ref_st < 0 {
+                        ref_st
+                    } else {
+                        STATUS_ACCESS_DENIED
+                    },
+                    17,
+                    output_buffer,
+                    output_buffer_len,
+                    return_output_len,
+                );
+            }
+            let mut kernel_hive_handle: *mut c_void = null_mut();
+            // SAFETY: `key_obj` is a referenced `CM_KEY_BODY`; `OBJ_KERNEL_HANDLE` yields
+            // a kernel handle usable across all sandbox threads regardless of service handle table.
+            let open_st = unsafe {
+                ObOpenObjectByPointer(
+                    key_obj,
+                    OBJ_KERNEL_HANDLE,
+                    null_mut(),
+                    KEY_ALL_ACCESS,
+                    CmKeyObjectType,
+                    KERNEL_MODE,
+                    &mut kernel_hive_handle,
+                )
+            };
+            // SAFETY: Releases the reference acquired by `ObReferenceObjectByHandle`.
+            unsafe { ObfDereferenceObject(key_obj) };
+            if open_st < 0 || kernel_hive_handle.is_null() {
+                return write_status_reply(
+                    header.seq_id,
+                    if open_st < 0 {
+                        open_st
+                    } else {
+                        STATUS_ACCESS_DENIED
+                    },
+                    18,
+                    output_buffer,
+                    output_buffer_len,
+                    return_output_len,
+                );
+            }
+            let Some(hive_root) = PoolArc::try_new_init(KernelHiveRoot(kernel_hive_handle), |_| {})
+            else {
+                // `PoolArc::try_new_init` already dropped `KernelHiveRoot`, closing the handle.
+                return STATUS_INSUFFICIENT_RESOURCES;
+            };
+
             let net = NetworkMode::from_u8(reg.network_mode).unwrap_or(NetworkMode::Offline);
-            let tier = TierMode::from_u8(reg.tier_mode).unwrap_or(TierMode::Native);
             let st = BOX_TABLE.register_box(
                 reg.box_id,
                 reg.root_pid,
                 actual_ctime,
                 net,
-                tier,
                 box_root_upper,
                 blob,
+                fs_overlay,
+                reg_overlay,
+                Some(hive_root),
+                Some(meta_writer),
             );
             write_status_reply(
                 header.seq_id,
@@ -412,6 +520,34 @@ unsafe extern "system" fn on_message(
     }
 }
 
+fn write_reply_frame(
+    kind: MessageKind,
+    seq_id: u64,
+    payload_len: usize,
+    output_buffer: *mut c_void,
+    output_buffer_len: u32,
+    return_output_len: *mut u32,
+    encode_payload: impl FnOnce(&mut [u8]),
+) -> NtStatus {
+    let total = MessageHeader::SIZE + payload_len;
+    if output_buffer.is_null() || (output_buffer_len as usize) < total {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    let mut reply = [0u8; MessageHeader::SIZE + ReplyStatsPayload::SIZE];
+    let _ = MessageHeader::new(kind, seq_id, payload_len as u32)
+        .encode(&mut reply[..MessageHeader::SIZE]);
+    encode_payload(&mut reply[MessageHeader::SIZE..total]);
+
+    // SAFETY: `FltMgr` validated `output_buffer` for `output_buffer_len >= total` bytes.
+    let dst = unsafe { core::slice::from_raw_parts_mut(output_buffer.cast::<u8>(), total) };
+    dst.copy_from_slice(&reply[..total]);
+    if !return_output_len.is_null() {
+        // SAFETY: Valid kernel pointer provided by FltMgr.
+        unsafe { *return_output_len = total as u32 };
+    }
+    STATUS_SUCCESS
+}
+
 fn write_status_reply(
     seq_id: u64,
     nt_status: NtStatus,
@@ -420,31 +556,21 @@ fn write_status_reply(
     output_buffer_len: u32,
     return_output_len: *mut u32,
 ) -> NtStatus {
-    let total = MessageHeader::SIZE + ReplyStatusPayload::SIZE;
-    if output_buffer.is_null() || (output_buffer_len as usize) < total {
-        return STATUS_BUFFER_TOO_SMALL;
-    }
-    let mut reply = vec![0u8; total];
-    let _ = MessageHeader::new(
+    write_reply_frame(
         MessageKind::ReplyStatus,
         seq_id,
-        ReplyStatusPayload::SIZE as u32,
+        ReplyStatusPayload::SIZE,
+        output_buffer,
+        output_buffer_len,
+        return_output_len,
+        |buf| {
+            let _ = ReplyStatusPayload {
+                nt_status,
+                detail_code,
+            }
+            .encode(buf);
+        },
     )
-    .encode(&mut reply[..MessageHeader::SIZE]);
-    let _ = ReplyStatusPayload {
-        nt_status,
-        detail_code,
-    }
-    .encode(&mut reply[MessageHeader::SIZE..]);
-
-    // SAFETY: `FltMgr` validated `output_buffer` for `output_buffer_len >= total` bytes.
-    let dst = unsafe { core::slice::from_raw_parts_mut(output_buffer.cast::<u8>(), total) };
-    dst.copy_from_slice(&reply);
-    if !return_output_len.is_null() {
-        // SAFETY: Valid kernel pointer provided by FltMgr.
-        unsafe { *return_output_len = total as u32 };
-    }
-    STATUS_SUCCESS
 }
 
 fn write_stats_reply(
@@ -454,25 +580,15 @@ fn write_stats_reply(
     output_buffer_len: u32,
     return_output_len: *mut u32,
 ) -> NtStatus {
-    let total = MessageHeader::SIZE + ReplyStatsPayload::SIZE;
-    if output_buffer.is_null() || (output_buffer_len as usize) < total {
-        return STATUS_BUFFER_TOO_SMALL;
-    }
-    let mut reply = vec![0u8; total];
-    let _ = MessageHeader::new(
+    write_reply_frame(
         MessageKind::ReplyStats,
         seq_id,
-        ReplyStatsPayload::SIZE as u32,
+        ReplyStatsPayload::SIZE,
+        output_buffer,
+        output_buffer_len,
+        return_output_len,
+        |buf| {
+            let _ = stats.encode(buf);
+        },
     )
-    .encode(&mut reply[..MessageHeader::SIZE]);
-    let _ = stats.encode(&mut reply[MessageHeader::SIZE..]);
-
-    // SAFETY: `FltMgr` validated `output_buffer` for `output_buffer_len >= total` bytes.
-    let dst = unsafe { core::slice::from_raw_parts_mut(output_buffer.cast::<u8>(), total) };
-    dst.copy_from_slice(&reply);
-    if !return_output_len.is_null() {
-        // SAFETY: Valid kernel pointer provided by FltMgr.
-        unsafe { *return_output_len = total as u32 };
-    }
-    STATUS_SUCCESS
 }
