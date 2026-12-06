@@ -7,6 +7,7 @@ use core::ptr::{null, null_mut};
 
 use crate::policy_net::{
     NetDecision, classify_ipv4_connect, classify_ipv6_connect, classify_listen,
+    classify_resource_assignment,
 };
 
 use super::ffi::{Guid, IoCreateDevice, IoDeleteDevice, NtStatus, STATUS_SUCCESS};
@@ -53,6 +54,30 @@ const FWPM_LAYER_ALE_AUTH_LISTEN_V6: Guid = Guid {
     data3: 0x4814,
     data4: [0xb4, 0xbd, 0xa9, 0xfb, 0xc9, 0x5a, 0x32, 0x1b],
 };
+const FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4: Guid = Guid {
+    data1: 0xe1cd9fe7,
+    data2: 0xf4b5,
+    data3: 0x4273,
+    data4: [0x96, 0xc0, 0x59, 0x2e, 0x48, 0x7b, 0x86, 0x50],
+};
+const FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6: Guid = Guid {
+    data1: 0xa3b42c97,
+    data2: 0x9f04,
+    data3: 0x4672,
+    data4: [0xb8, 0x7e, 0xce, 0xe9, 0xc4, 0x83, 0x25, 0x7f],
+};
+const FWPM_LAYER_ALE_RESOURCE_ASSIGNMENT_V4: Guid = Guid {
+    data1: 0x1247d66d,
+    data2: 0x0b60,
+    data3: 0x4a15,
+    data4: [0x8d, 0x44, 0x71, 0x55, 0xd0, 0xf5, 0x3a, 0x0c],
+};
+const FWPM_LAYER_ALE_RESOURCE_ASSIGNMENT_V6: Guid = Guid {
+    data1: 0x55a650e1,
+    data2: 0x5f0a,
+    data3: 0x4eca,
+    data4: [0xa6, 0x53, 0x88, 0xf5, 0x3b, 0x26, 0xaa, 0x8c],
+};
 
 // Static Holt WFP sublayer and callout GUIDs.
 const HOLT_SUBLAYER_GUID: Guid = Guid {
@@ -84,6 +109,30 @@ const CALLOUT_LISTEN_V6_GUID: Guid = Guid {
     data2: 0x9c4e,
     data3: 0x4d11,
     data4: [0x8a, 0x31, 0x6f, 0x12, 0x90, 0x48, 0x4f, 0x05],
+};
+const CALLOUT_RECV_ACCEPT_V4_GUID: Guid = Guid {
+    data1: 0x7a2f4b15,
+    data2: 0x9c4e,
+    data3: 0x4d11,
+    data4: [0x8a, 0x31, 0x6f, 0x12, 0x90, 0x48, 0x4f, 0x06],
+};
+const CALLOUT_RECV_ACCEPT_V6_GUID: Guid = Guid {
+    data1: 0x7a2f4b16,
+    data2: 0x9c4e,
+    data3: 0x4d11,
+    data4: [0x8a, 0x31, 0x6f, 0x12, 0x90, 0x48, 0x4f, 0x07],
+};
+const CALLOUT_RESOURCE_ASSIGN_V4_GUID: Guid = Guid {
+    data1: 0x7a2f4b17,
+    data2: 0x9c4e,
+    data3: 0x4d11,
+    data4: [0x8a, 0x31, 0x6f, 0x12, 0x90, 0x48, 0x4f, 0x08],
+};
+const CALLOUT_RESOURCE_ASSIGN_V6_GUID: Guid = Guid {
+    data1: 0x7a2f4b18,
+    data2: 0x9c4e,
+    data3: 0x4d11,
+    data4: [0x8a, 0x31, 0x6f, 0x12, 0x90, 0x48, 0x4f, 0x09],
 };
 
 static DISPLAY_NAME: [u16; 10] = [
@@ -291,7 +340,7 @@ unsafe extern "system" {
 pub struct WfpHandles {
     pub device_object: *mut c_void,
     pub engine_handle: *mut c_void,
-    pub callout_ids: [u32; 4],
+    pub callout_ids: [u32; 8],
 }
 
 impl WfpHandles {
@@ -299,7 +348,7 @@ impl WfpHandles {
         Self {
             device_object: null_mut(),
             engine_handle: null_mut(),
-            callout_ids: [0; 4],
+            callout_ids: [0; 8],
         }
     }
 }
@@ -393,7 +442,7 @@ pub fn register(driver_object: *mut c_void, out: &mut WfpHandles) -> NtStatus {
         *mut FwpsClassifyOut0,
     );
 
-    let specs: [(Guid, Guid, ClassifyFn); 4] = [
+    let specs: [(Guid, Guid, ClassifyFn); 8] = [
         (
             CALLOUT_CONNECT_V4_GUID,
             FWPM_LAYER_ALE_AUTH_CONNECT_V4,
@@ -413,6 +462,26 @@ pub fn register(driver_object: *mut c_void, out: &mut WfpHandles) -> NtStatus {
             CALLOUT_LISTEN_V6_GUID,
             FWPM_LAYER_ALE_AUTH_LISTEN_V6,
             classify_listen_any,
+        ),
+        (
+            CALLOUT_RECV_ACCEPT_V4_GUID,
+            FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
+            classify_connect_v4,
+        ),
+        (
+            CALLOUT_RECV_ACCEPT_V6_GUID,
+            FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
+            classify_connect_v6,
+        ),
+        (
+            CALLOUT_RESOURCE_ASSIGN_V4_GUID,
+            FWPM_LAYER_ALE_RESOURCE_ASSIGNMENT_V4,
+            classify_resource_assignment_any,
+        ),
+        (
+            CALLOUT_RESOURCE_ASSIGN_V6_GUID,
+            FWPM_LAYER_ALE_RESOURCE_ASSIGNMENT_V6,
+            classify_resource_assignment_any,
         ),
     ];
 
@@ -658,13 +727,9 @@ unsafe extern "system" fn classify_connect_v6(
     apply_decision(pid, classify_ipv6_connect(mode, remote_ip), classify_out);
 }
 
-unsafe extern "system" fn classify_listen_any(
-    _in_fixed: *const FwpsIncomingValues0,
+fn classify_mode_only(
     in_meta: *const FwpsIncomingMetadataValues0,
-    _layer_data: *mut c_void,
-    _classify_ctx: *const c_void,
-    _filter: *const c_void,
-    _flow_ctx: u64,
+    policy_fn: fn(holt_abi::NetworkMode) -> NetDecision,
     classify_out: *mut FwpsClassifyOut0,
 ) {
     let Some(pid) = extract_pid(in_meta) else {
@@ -675,5 +740,29 @@ unsafe extern "system" fn classify_listen_any(
         apply_decision(pid, NetDecision::Permit, classify_out);
         return;
     };
-    apply_decision(pid, classify_listen(mode), classify_out);
+    apply_decision(pid, policy_fn(mode), classify_out);
+}
+
+unsafe extern "system" fn classify_listen_any(
+    _in_fixed: *const FwpsIncomingValues0,
+    in_meta: *const FwpsIncomingMetadataValues0,
+    _layer_data: *mut c_void,
+    _classify_ctx: *const c_void,
+    _filter: *const c_void,
+    _flow_ctx: u64,
+    classify_out: *mut FwpsClassifyOut0,
+) {
+    classify_mode_only(in_meta, classify_listen, classify_out);
+}
+
+unsafe extern "system" fn classify_resource_assignment_any(
+    _in_fixed: *const FwpsIncomingValues0,
+    in_meta: *const FwpsIncomingMetadataValues0,
+    _layer_data: *mut c_void,
+    _classify_ctx: *const c_void,
+    _filter: *const c_void,
+    _flow_ctx: u64,
+    classify_out: *mut FwpsClassifyOut0,
+) {
+    classify_mode_only(in_meta, classify_resource_assignment, classify_out);
 }

@@ -35,13 +35,22 @@ unsafe extern "system" fn on_process_notify(
     }
 
     // SAFETY: Non-null `create_info` is provided by the kernel for the lifetime
-    // of this notification callback.
+    // of this notification callback. Check both `parent_process_id` and
+    // `creating_process_id` (`CreatingThreadId.UniqueProcess`) so spoofing
+    // `PROC_THREAD_ATTRIBUTE_PARENT_PROCESS` cannot escape confinement.
     let parent_pid = unsafe { (*create_info).parent_process_id } as usize as u32;
-    if parent_pid <= 4 {
+    let creator_pid = unsafe { (*create_info).creating_process_id } as usize as u32;
+    if parent_pid <= 4 && creator_pid <= 4 {
         return;
     }
 
     // SAFETY: `process` is a valid kernel `EPROCESS` pointer for the created process.
     let creation_time = unsafe { PsGetProcessCreateTimeQuadPart(process) } as u64;
-    BOX_TABLE.attach_child_if_parent_confined(parent_pid, pid, creation_time);
+    let st = BOX_TABLE.attach_child_if_parent_confined(creator_pid, parent_pid, pid, creation_time);
+    if st < 0 {
+        // SAFETY: `create_info` is non-null and writable for the duration of this
+        // creation notification; a failure `CreationStatus` makes the kernel
+        // abort creating the untracked child.
+        unsafe { (*create_info).creation_status = st };
+    }
 }
