@@ -2,6 +2,7 @@
 
 //! `holt-svc` LocalSystem broker service library.
 
+pub mod anticheat;
 pub mod box_store;
 pub mod cmdline;
 pub mod installer;

@@ -1,9 +1,12 @@
 //! Persisted sandbox storage inspection (`C:\HoltBoxes\<id>`), FS/registry diff
 //! generation, and clean box wiping.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
+
+use holt_vfs_core::delta::BoxOverlayIndex;
+use holt_vfs_core::meta_log::replay_meta_log;
 
 use crate::rpc::{DiffFsEntry, DiffRegEntry, StoredBoxSummary, parse_box_id};
 
@@ -73,9 +76,10 @@ pub fn list_stored_boxes_in(
         if caller.authorize_box(&name, owner.as_deref()).is_err() {
             continue;
         }
-        let fs_dir = box_dir.join("FS");
-        let mut fs_entries = Vec::new();
-        collect_fs_entries(&fs_dir, &fs_dir, &mut fs_entries);
+        let (fs_entries, fs_scan_error) = match collect_box_fs_diff(&box_dir) {
+            Ok(entries) => (entries, None),
+            Err(e) => (Vec::new(), Some(e)),
+        };
         let fs_file_count = fs_entries.len() as u64;
         let fs_total_bytes = fs_entries.iter().map(|e| e.size_bytes).sum();
         let has_reg_hive = box_dir.join("reg").join("overlay.hiv").is_file();
@@ -86,39 +90,153 @@ pub fn list_stored_boxes_in(
             fs_file_count,
             fs_total_bytes,
             has_reg_hive,
+            fs_scan_error,
         });
     }
     out.sort_by(|a, b| a.box_id_hex.cmp(&b.box_id_hex));
     Ok(out)
 }
 
-/// Collects all Delta filesystem entries under `<box_dir>\FS`.
-pub fn collect_box_fs_diff(box_dir: &Path) -> Vec<DiffFsEntry> {
-    let fs_dir = box_dir.join("FS");
-    let mut out = Vec::new();
-    collect_fs_entries(&fs_dir, &fs_dir, &mut out);
-    out.sort_by(|a, b| a.logical_path.cmp(&b.logical_path));
-    out
+/// Collects all Delta filesystem entries under `<box_dir>\FS` plus any
+/// tombstones or opaque directories recorded in `<box_dir>\META.LOG`.
+///
+/// Any directory or entry that cannot be read fails the whole collection so
+/// an incomplete forensic diff is never reported as complete. Entries that
+/// vanish mid-walk (the box is still running) are skipped.
+pub fn collect_box_fs_diff(box_dir: &Path) -> Result<Vec<DiffFsEntry>, String> {
+    Ok(collect_fs_and_meta(box_dir)?.0)
 }
 
-fn collect_fs_entries(root: &Path, cur: &Path, out: &mut Vec<DiffFsEntry>) {
-    let Ok(rd) = fs::read_dir(cur) else {
-        return;
+fn collect_fs_and_meta(box_dir: &Path) -> Result<(Vec<DiffFsEntry>, BoxOverlayIndex), String> {
+    let fs_dir = box_dir.join("FS");
+    let mut fs_entries = Vec::new();
+    collect_fs_entries(&fs_dir, &fs_dir, &mut fs_entries)?;
+    let (fs_overlay, reg_overlay) = replay_box_meta_log(box_dir)?;
+    append_fs_meta_entries(&fs_overlay, &mut fs_entries);
+    fs_entries.sort_by(|a, b| a.logical_path.cmp(&b.logical_path));
+    Ok((fs_entries, reg_overlay))
+}
+
+fn replay_box_meta_log(box_dir: &Path) -> Result<(BoxOverlayIndex, BoxOverlayIndex), String> {
+    let mut fs_overlay = BoxOverlayIndex::new();
+    let mut reg_overlay = BoxOverlayIndex::new();
+    let meta_path = ["META.LOG", "meta.log"]
+        .into_iter()
+        .map(|name| box_dir.join(name))
+        .find(|p| p.is_file());
+    let Some(path) = meta_path else {
+        return Ok((fs_overlay, reg_overlay));
     };
-    for entry in rd.flatten() {
-        let path = entry.path();
-        if let Ok(meta) = entry.metadata() {
-            if meta.is_dir() {
-                collect_fs_entries(root, &path, out);
-            } else if meta.is_file() {
-                let rel = path.strip_prefix(root).unwrap_or(&path);
-                out.push(DiffFsEntry {
-                    logical_path: format_delta_relative_path(rel),
-                    size_bytes: meta.len(),
-                });
-            }
+    let bytes = fs::read(&path).map_err(|e| format!("failed reading {}: {e}", path.display()))?;
+    replay_meta_log(&bytes, &mut fs_overlay, &mut reg_overlay)
+        .map_err(|e| format!("failed replaying {}: {e:?}", path.display()))?;
+    Ok((fs_overlay, reg_overlay))
+}
+
+fn append_fs_meta_entries(fs_overlay: &BoxOverlayIndex, out: &mut Vec<DiffFsEntry>) {
+    for path in fs_overlay.tombstone_entries() {
+        out.push(DiffFsEntry {
+            logical_path: format!("[deleted] {}", String::from_utf16_lossy(path)),
+            size_bytes: 0,
+        });
+    }
+    for path in fs_overlay.opaque_entries() {
+        out.push(DiffFsEntry {
+            logical_path: format!("[opaque dir] {}", String::from_utf16_lossy(path)),
+            size_bytes: 0,
+        });
+    }
+}
+
+fn merge_reg_meta_entries(
+    live_reg: Vec<DiffRegEntry>,
+    reg_overlay: &BoxOverlayIndex,
+) -> Vec<DiffRegEntry> {
+    let mut by_key: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for entry in live_reg {
+        by_key
+            .entry(entry.key_path)
+            .or_default()
+            .extend(entry.values);
+    }
+    for key_u16 in reg_overlay.tombstone_entries() {
+        let key = String::from_utf16_lossy(key_u16);
+        let vals = by_key.entry(key).or_default();
+        let tag = "[deleted key]".to_string();
+        if !vals.contains(&tag) {
+            vals.push(tag);
         }
     }
+    for (key_u16, val_u16) in reg_overlay.value_tombstones().iter() {
+        let key = String::from_utf16_lossy(key_u16);
+        let val_name = if val_u16.is_empty() {
+            "(Default)".to_string()
+        } else {
+            String::from_utf16_lossy(val_u16)
+        };
+        let vals = by_key.entry(key).or_default();
+        let tag = format!("[deleted value] {val_name}");
+        if !vals.contains(&tag) {
+            vals.push(tag);
+        }
+    }
+    by_key
+        .into_iter()
+        .map(|(key_path, values)| DiffRegEntry { key_path, values })
+        .collect()
+}
+
+/// Combines Delta FS entries, live/offline overlay hive entries, and `META.LOG`
+/// tombstones/opaques for a single box directory.
+pub fn collect_box_diff_in(
+    box_dir: &Path,
+    live_reg: Vec<DiffRegEntry>,
+) -> Result<(Vec<DiffFsEntry>, Vec<DiffRegEntry>), String> {
+    let (fs_entries, reg_overlay) = collect_fs_and_meta(box_dir)?;
+    let reg_entries = merge_reg_meta_entries(live_reg, &reg_overlay);
+    Ok((fs_entries, reg_entries))
+}
+
+fn collect_fs_entries(root: &Path, cur: &Path, out: &mut Vec<DiffFsEntry>) -> Result<(), String> {
+    let rd = match fs::read_dir(cur) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("failed reading {}: {e}", cur.display())),
+    };
+    for entry in rd {
+        let entry = entry.map_err(|e| format!("failed reading {}: {e}", cur.display()))?;
+        let path = entry.path();
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("failed reading {}: {e}", path.display())),
+        };
+        if is_reparse_or_symlink(&meta) {
+            continue;
+        }
+        if meta.is_dir() {
+            collect_fs_entries(root, &path, out)?;
+        } else if meta.is_file() {
+            let rel = path.strip_prefix(root).unwrap_or(&path);
+            out.push(DiffFsEntry {
+                logical_path: format_delta_relative_path(rel),
+                size_bytes: meta.len(),
+            });
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+}
+
+#[cfg(not(windows))]
+fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+    meta.file_type().is_symlink()
 }
 
 /// Maps a Delta-relative path (such as `HarddiskVolume3/foo/bar.txt`) into a
@@ -158,19 +276,16 @@ pub fn wipe_box_in(boxes_root: &Path, box_id_hex: &str, is_active: bool) -> Resu
     if !target.exists() {
         return Err(format!("box '{canonical}' does not exist"));
     }
-    #[cfg(windows)]
-    {
-        let _ = crate::reg_hive::unmount_box_hive(&canonical);
-    }
     fs::remove_dir_all(&target)
         .map_err(|e| format!("failed removing {}: {e}", target.display()))?;
     Ok(())
 }
 
 /// Computes both filesystem Delta and registry overlay hive diff entries for `box_id_hex`.
+#[cfg(windows)]
 pub fn diff_box(
     box_id_hex: &str,
-    is_active: bool,
+    active_hive_root: Option<crate::security::HandleGuard>,
 ) -> Result<(String, Vec<DiffFsEntry>, Vec<DiffRegEntry>), String> {
     let parsed = parse_box_id(box_id_hex)?;
     let canonical = crate::rpc::format_box_id(&parsed);
@@ -178,14 +293,23 @@ pub fn diff_box(
     if !box_dir.is_dir() {
         return Err(format!("box '{canonical}' not found"));
     }
-    let fs_entries = collect_box_fs_diff(&box_dir);
-    #[cfg(windows)]
-    let reg_entries = crate::reg_hive::enumerate_box_hive(&canonical, is_active)?;
-    #[cfg(not(windows))]
-    let reg_entries = {
-        let _ = is_active;
-        Vec::new()
-    };
+    let live_reg = crate::reg_hive::enumerate_box_hive(&canonical, active_hive_root)?;
+    let (fs_entries, reg_entries) = collect_box_diff_in(&box_dir, live_reg)?;
+    Ok((canonical, fs_entries, reg_entries))
+}
+
+#[cfg(not(windows))]
+pub fn diff_box(
+    box_id_hex: &str,
+    _is_active: bool,
+) -> Result<(String, Vec<DiffFsEntry>, Vec<DiffRegEntry>), String> {
+    let parsed = parse_box_id(box_id_hex)?;
+    let canonical = crate::rpc::format_box_id(&parsed);
+    let box_dir = Path::new(HOLT_BOXES_ROOT).join(&canonical);
+    if !box_dir.is_dir() {
+        return Err(format!("box '{canonical}' not found"));
+    }
+    let (fs_entries, reg_entries) = collect_box_diff_in(&box_dir, Vec::new())?;
     Ok((canonical, fs_entries, reg_entries))
 }
 
@@ -255,7 +379,7 @@ mod tests {
         assert!(admin.authorize_box(id, Some(&user_a.sid)).is_ok());
         assert!(admin.authorize_box(id, None).is_ok());
 
-        let diff = collect_box_fs_diff(&root.join(id));
+        let diff = collect_box_fs_diff(&root.join(id)).unwrap();
         assert_eq!(diff.len(), 1);
         assert_eq!(diff[0].logical_path, r"C:\game\cfg.ini");
         assert_eq!(diff[0].size_bytes, 9);
@@ -264,6 +388,146 @@ mod tests {
         assert!(wipe_box_in(&root, "../escape", false).is_err());
         wipe_box_in(&root, id, false).unwrap();
         assert!(!root.join(id).exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_delta_entries_fail_the_diff_and_flag_the_listing() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp_dir("unreadable");
+        let id = "0123456789abcdef0123456789abcdef";
+        let fs_root = root.join(id).join("FS").join("C");
+        let hidden = fs_root.join("hidden");
+        fs::create_dir_all(&hidden).unwrap();
+        fs::write(fs_root.join("visible.txt"), b"ok").unwrap();
+        fs::write(hidden.join("secret.bin"), b"payload").unwrap();
+        fs::set_permissions(&hidden, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let err = collect_box_fs_diff(&root.join(id)).unwrap_err();
+        assert!(err.contains("hidden"), "{err}");
+
+        let admin = CallerIdentity {
+            pid: 1,
+            sid: "S-1-5-18".to_string(),
+            is_admin: true,
+        };
+        let listed = list_stored_boxes_in(&root, &BTreeSet::new(), &admin).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].fs_scan_error.is_some());
+
+        fs::set_permissions(&hidden, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(collect_box_fs_diff(&root.join(id)).unwrap().len(), 2);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skips_symlink_directory_loops_without_recursing() {
+        let root = temp_dir("symlink-loop");
+        let id = "0123456789abcdef0123456789abcdef";
+        let c_dir = root.join(id).join("FS").join("C");
+        fs::create_dir_all(&c_dir).unwrap();
+        fs::write(c_dir.join("real.txt"), b"ok").unwrap();
+        std::os::unix::fs::symlink(&c_dir, c_dir.join("loop")).unwrap();
+
+        let diff = collect_box_fs_diff(&root.join(id)).unwrap();
+        assert_eq!(diff.len(), 1);
+        assert_eq!(diff[0].logical_path, r"C:\real.txt");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn replays_meta_log_tombstones_and_opaques_into_box_diff() {
+        use holt_vfs_core::meta_log::{MetaOp, encode_header, encode_record};
+
+        let root = temp_dir("meta-diff");
+        let id = "0123456789abcdef0123456789abcdef";
+        let box_dir = root.join(id);
+        fs::create_dir_all(box_dir.join("FS").join("C")).unwrap();
+        fs::write(box_dir.join("FS").join("C").join("new.txt"), b"hi").unwrap();
+
+        let mut log = Vec::new();
+        assert!(encode_header(&mut log));
+        let fs_del: Vec<u16> = r"\DEVICE\HARDDISKVOLUME3\DATA\OLD.TXT"
+            .encode_utf16()
+            .collect();
+        assert!(encode_record(
+            MetaOp::FsTombstoneAdd,
+            &fs_del,
+            None,
+            false,
+            &mut log
+        ));
+        let fs_op: Vec<u16> = r"\DEVICE\HARDDISKVOLUME3\DATA\NEWDIR"
+            .encode_utf16()
+            .collect();
+        assert!(encode_record(
+            MetaOp::FsOpaqueAdd,
+            &fs_op,
+            None,
+            true,
+            &mut log
+        ));
+
+        let reg_k: Vec<u16> = r"\REGISTRY\USER\S-1-5-21\SOFTWARE\APP"
+            .encode_utf16()
+            .collect();
+        let reg_v: Vec<u16> = "TOKEN".encode_utf16().collect();
+        assert!(encode_record(
+            MetaOp::RegValueTombstoneAdd,
+            &reg_k,
+            Some(&reg_v),
+            false,
+            &mut log
+        ));
+        let reg_del: Vec<u16> = r"\REGISTRY\USER\S-1-5-21\SOFTWARE\OLD"
+            .encode_utf16()
+            .collect();
+        assert!(encode_record(
+            MetaOp::RegTombstoneAdd,
+            &reg_del,
+            None,
+            true,
+            &mut log
+        ));
+        fs::write(box_dir.join("META.LOG"), &log).unwrap();
+
+        let live_reg = vec![DiffRegEntry {
+            key_path: r"\REGISTRY\USER\S-1-5-21\SOFTWARE\APP".to_string(),
+            values: vec!["LiveVal".to_string()],
+        }];
+        let (fs_diff, reg_diff) = collect_box_diff_in(&box_dir, live_reg).unwrap();
+        assert!(
+            fs_diff
+                .iter()
+                .any(|e| e.logical_path == r"[deleted] \DEVICE\HARDDISKVOLUME3\DATA\OLD.TXT")
+        );
+        assert!(
+            fs_diff
+                .iter()
+                .any(|e| e.logical_path == r"[opaque dir] \DEVICE\HARDDISKVOLUME3\DATA\NEWDIR")
+        );
+        assert!(
+            fs_diff
+                .iter()
+                .any(|e| e.logical_path == r"C:\new.txt" && e.size_bytes == 2)
+        );
+        assert_eq!(reg_diff.len(), 2);
+        assert!(
+            reg_diff
+                .iter()
+                .any(|r| r.key_path == r"\REGISTRY\USER\S-1-5-21\SOFTWARE\APP"
+                    && r.values.contains(&"[deleted value] TOKEN".to_string()))
+        );
+        assert!(
+            reg_diff
+                .iter()
+                .any(|r| r.key_path == r"\REGISTRY\USER\S-1-5-21\SOFTWARE\OLD"
+                    && r.values == vec!["[deleted key]".to_string()])
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -8,6 +8,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+holt-vfs-core = { path = "../holt-vfs-core" }
 serde.workspace = true
 serde_json.workspace = true
 zip = { version = "2", default-features = false, features = ["deflate"] }
@@ -20,12 +21,16 @@ holt-abi.workspace = true
 holt-hid.workspace = true
 holt-policy.workspace = true
 windows-sys = { version = "0.59", features = [
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
+    "Wdk_System_Registry",
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Devices_HumanInterfaceDevice",
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_Security_Authorization",
+    "Win32_Security_Isolation",
     "Win32_Storage_FileSystem",
     "Win32_Storage_InstallableFileSystems",
     "Win32_System_Diagnostics_Debug",
@@ -38,4 +43,6 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Services",
     "Win32_System_StationsAndDesktops",
     "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
 ] }

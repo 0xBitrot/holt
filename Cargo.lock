@@ -252,6 +252,7 @@ dependencies = [
  "holt-abi",
  "holt-hid",
  "holt-policy",
+ "holt-vfs-core",
  "serde",
  "serde_json",
  "windows-sys 0.59.0",
