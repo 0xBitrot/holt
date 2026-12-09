@@ -1,20 +1,134 @@
 //! Transactional application installer (`holt install`):
-//! - Fast archive unpack (`.zip`) directly into `C:\HoltApps\<name>\` with
-//!   path-traversal and decompression-bomb checks.
+//! - Fast archive unpack (`.zip`) into a staging directory with path-traversal
+//!   and decompression-bomb checks, swapped into `C:\HoltApps\<name>\` only
+//!   after the whole archive extracted and was frozen read-only.
 //! - Sandboxed installer execution (`.exe` / `.msi`) under offline Ring 0
 //!   containment with optional `holt-shim.dll` SCM stubbing, followed by
 //!   freezing the installed tree to Read-Only and generating a declarative
 //!   profile under `C:\HoltProfiles\<name>.toml`.
 
+use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{Read, Write};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
 use zip::ZipArchive;
 
 pub const HOLT_APPS_ROOT: &str = r"C:\HoltApps";
 pub const HOLT_SAVES_ROOT: &str = r"C:\HoltSaves";
 pub const HOLT_PROFILES_ROOT: &str = r"C:\HoltProfiles";
+pub const INSTALL_MANIFEST_FILE: &str = "holt-install-manifest.json";
+
+/// Detected installer/archive format for `holt install`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallerKind {
+    Zip,
+    SevenZip,
+    Msi,
+    InnoSetupExe,
+    GenericExe,
+}
+
+/// Captured `Run` / `RunOnce` entry recorded during sandboxed installation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunOnceEntry {
+    pub registry_key: String,
+    pub value_name: String,
+    pub command: String,
+}
+
+/// Machine-readable installation manifest stored inside the frozen app tree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstallManifest {
+    pub app_name: String,
+    pub method: String,
+    pub install_dir: String,
+    pub files_installed: u64,
+    pub run_entries: Vec<RunOnceEntry>,
+}
+
+/// Classifies an archive or installer binary by extension and file signatures
+/// (e.g. detecting Inno Setup EXEs for static extraction).
+pub fn classify_installer_source(path: &Path) -> Result<InstallerKind, String> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "zip" => Ok(InstallerKind::Zip),
+        "7z" => Ok(InstallerKind::SevenZip),
+        "msi" => Ok(InstallerKind::Msi),
+        "exe" => {
+            if file_contains_inno_signature(path)? {
+                Ok(InstallerKind::InnoSetupExe)
+            } else {
+                Ok(InstallerKind::GenericExe)
+            }
+        }
+        _ => {
+            let mut f =
+                File::open(path).map_err(|e| format!("failed opening {}: {e}", path.display()))?;
+            let mut magic = [0u8; 6];
+            let n = f
+                .read(&mut magic)
+                .map_err(|e| format!("failed reading {}: {e}", path.display()))?;
+            if n >= 4 && &magic[..4] == b"PK\x03\x04" {
+                Ok(InstallerKind::Zip)
+            } else if n >= 6 && &magic[..6] == b"7z\xBC\xAF\x27\x1C" {
+                Ok(InstallerKind::SevenZip)
+            } else {
+                Ok(InstallerKind::GenericExe)
+            }
+        }
+    }
+}
+
+fn file_contains_inno_signature(path: &Path) -> Result<bool, String> {
+    const MARKERS: &[&[u8]] = &[
+        b"Inno Setup Setup Data",
+        b"Inno Setup Messages",
+        b"JR.Inno.Setup",
+    ];
+    let mut f = File::open(path).map_err(|e| format!("failed opening {}: {e}", path.display()))?;
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut total_scanned = 0usize;
+    const MAX_SCAN_BYTES: usize = 8 * 1024 * 1024;
+    let max_marker = MARKERS.iter().map(|m| m.len()).max().unwrap_or(0);
+    let mut overlap = 0usize;
+    while total_scanned < MAX_SCAN_BYTES {
+        let n = f
+            .read(&mut buf[overlap..])
+            .map_err(|e| format!("failed scanning {}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        let valid = overlap + n;
+        let hay = &buf[..valid];
+        if MARKERS
+            .iter()
+            .any(|m| hay.windows(m.len()).any(|w| w == *m))
+        {
+            return Ok(true);
+        }
+        total_scanned += n;
+        overlap = valid.min(max_marker.saturating_sub(1));
+        if overlap > 0 {
+            buf.copy_within(valid - overlap..valid, 0);
+        }
+    }
+    Ok(false)
+}
+
+pub fn write_install_manifest(dir: &Path, manifest: &InstallManifest) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(manifest)
+        .map_err(|e| format!("failed serializing install manifest: {e}"))?;
+    let path = dir.join(INSTALL_MANIFEST_FILE);
+    fs::write(&path, json).map_err(|e| format!("failed writing {}: {e}", path.display()))
+}
 
 const MAX_ARCHIVE_FILES: u64 = 50_000;
 const MAX_ARCHIVE_BYTES: u64 = 16 * 1024 * 1024 * 1024; // 16 GiB
@@ -122,6 +236,267 @@ pub fn extract_zip_safely(archive_path: &Path, dest_dir: &Path) -> Result<u64, S
     Ok(files_extracted)
 }
 
+/// Result of [`install_zip_staged`] and [`install_in_place_with_rollback`]:
+/// the new tree is live at the install directory, and the replaced tree (if
+/// any) still needs removing.
+#[derive(Debug, PartialEq, Eq)]
+pub struct StagedInstall {
+    pub files: u64,
+    pub previous: Option<PathBuf>,
+}
+
+/// Outcome of [`try_install_staged`], separating extraction failures (where
+/// MSI/Inno installers may safely fall back to sandboxed execution) from
+/// non-retryable finalization, swap, or post-swap errors.
+#[derive(Debug, PartialEq, Eq)]
+pub enum StagedAttempt {
+    Swapped(StagedInstall),
+    ExtractFailed(String),
+    Fatal(String),
+}
+
+/// Install directories that an installation in this process currently owns.
+static INSTALLS_IN_PROGRESS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+/// Exclusive claim on an install directory for the duration of one install
+/// attempt. [`install_in_place_with_rollback`] runs the installer directly in
+/// the final directory and its rollback deletes that directory by name, so
+/// without this claim a failing attempt would delete whatever a concurrent
+/// install had swapped in meanwhile. Concurrent attempts are refused rather
+/// than queued, since a sandboxed installer can run indefinitely.
+struct InstallDirClaim(String);
+
+impl InstallDirClaim {
+    fn acquire(install_dir: &Path) -> Result<Self, String> {
+        // Windows paths are case-insensitive: `Foo` and `foo` are one app dir.
+        let key = install_dir.to_string_lossy().to_ascii_lowercase();
+        let mut claimed = INSTALLS_IN_PROGRESS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !claimed.insert(key.clone()) {
+            return Err(format!(
+                "another installation into {} is already in progress",
+                install_dir.display()
+            ));
+        }
+        Ok(Self(key))
+    }
+}
+
+impl Drop for InstallDirClaim {
+    fn drop(&mut self) {
+        INSTALLS_IN_PROGRESS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.0);
+    }
+}
+
+/// Extracts `archive_path` into a fresh sibling of `install_dir`, runs
+/// `prepare` before and `finalize` after extraction on that staging tree, and
+/// only then swaps it into `install_dir`. Any failure before the swap leaves
+/// `install_dir` exactly as it was and removes the staging tree.
+pub fn install_zip_staged(
+    archive_path: &Path,
+    install_dir: &Path,
+    prepare: impl FnOnce(&Path) -> Result<(), String>,
+    finalize: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<StagedInstall, String> {
+    install_staged(
+        archive_path,
+        install_dir,
+        prepare,
+        |staging| extract_zip_safely(archive_path, staging),
+        finalize,
+    )
+}
+
+/// Generic transactional staging pipeline shared across static archive/package
+/// unpackers (`.zip`, `.7z`, administrative `.msi`, and `innoextract`).
+/// Fails without touching anything while another install into `install_dir`
+/// is in progress.
+pub fn try_install_staged(
+    source_path: &Path,
+    install_dir: &Path,
+    prepare: impl FnOnce(&Path) -> Result<(), String>,
+    extract: impl FnOnce(&Path) -> Result<u64, String>,
+    finalize: impl FnOnce(&Path) -> Result<(), String>,
+) -> StagedAttempt {
+    let _claim = match InstallDirClaim::acquire(install_dir) {
+        Ok(claim) => claim,
+        Err(e) => return StagedAttempt::Fatal(e),
+    };
+    let staging = match sibling_path(install_dir, "staging") {
+        Ok(p) => p,
+        Err(e) => return StagedAttempt::Fatal(e),
+    };
+    if let Err(e) = prepare(&staging) {
+        let _ = fs::remove_dir_all(&staging);
+        return StagedAttempt::Fatal(e);
+    }
+    let files = match extract(&staging).and_then(|files| require_files(files, source_path)) {
+        Ok(files) => files,
+        Err(e) => {
+            let _ = fs::remove_dir_all(&staging);
+            return StagedAttempt::ExtractFailed(e);
+        }
+    };
+    if let Err(e) = finalize(&staging) {
+        let _ = fs::remove_dir_all(&staging);
+        return StagedAttempt::Fatal(e);
+    }
+    match swap_into_place(&staging, install_dir) {
+        Ok(previous) => StagedAttempt::Swapped(StagedInstall { files, previous }),
+        Err(e) => {
+            let _ = fs::remove_dir_all(&staging);
+            StagedAttempt::Fatal(e)
+        }
+    }
+}
+
+/// Convenience wrapper over [`try_install_staged`] when no fallback path exists.
+pub fn install_staged(
+    source_path: &Path,
+    install_dir: &Path,
+    prepare: impl FnOnce(&Path) -> Result<(), String>,
+    extract: impl FnOnce(&Path) -> Result<u64, String>,
+    finalize: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<StagedInstall, String> {
+    match try_install_staged(source_path, install_dir, prepare, extract, finalize) {
+        StagedAttempt::Swapped(staged) => Ok(staged),
+        StagedAttempt::ExtractFailed(e) | StagedAttempt::Fatal(e) => Err(e),
+    }
+}
+
+/// Moves an existing `install_dir` aside, then runs `prepare`, `install`, and
+/// `finalize` against a fresh `install_dir`, so installers that record their
+/// own absolute install path see the final location. If any step fails or
+/// the install produced no files, the new tree is removed and the previous
+/// one restored. Fails without touching anything while another install into
+/// `install_dir` is in progress.
+pub fn install_in_place_with_rollback(
+    install_dir: &Path,
+    prepare: impl FnOnce(&Path) -> Result<(), String>,
+    install: impl FnOnce(&Path) -> Result<(), String>,
+    finalize: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<StagedInstall, String> {
+    let _claim = InstallDirClaim::acquire(install_dir)?;
+    let previous = move_aside(install_dir)?;
+    let result = prepare(install_dir)
+        .and_then(|()| install(install_dir))
+        .and_then(|()| count_files(install_dir))
+        .and_then(|files| require_files(files, install_dir))
+        .and_then(|files| finalize(install_dir).map(|()| files));
+    match result {
+        Ok(files) => Ok(StagedInstall { files, previous }),
+        Err(cause) => Err(roll_back(install_dir, previous.as_deref(), cause)),
+    }
+}
+
+fn require_files(files: u64, source: &Path) -> Result<u64, String> {
+    if files == 0 {
+        return Err(format!(
+            "{} produced no files; refusing to replace the installed application",
+            source.display()
+        ));
+    }
+    Ok(files)
+}
+
+fn roll_back(install_dir: &Path, previous: Option<&Path>, cause: String) -> String {
+    if let Err(e) = fs::remove_dir_all(install_dir)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        let kept = previous
+            .map(|p| format!("; previous install kept at {}", p.display()))
+            .unwrap_or_default();
+        return format!(
+            "{cause}; failed removing partial install {}: {e}{kept}",
+            install_dir.display()
+        );
+    }
+    if let Some(prev) = previous
+        && let Err(e) = fs::rename(prev, install_dir)
+    {
+        return format!(
+            "{cause}; failed restoring previous install from {}: {e}",
+            prev.display()
+        );
+    }
+    cause
+}
+
+/// Deletes the tree [`install_zip_staged`] or [`install_in_place_with_rollback`] moved aside.
+pub fn remove_previous_install(previous: &Path, install_dir: &Path) -> Result<(), String> {
+    fs::remove_dir_all(previous).map_err(|e| {
+        format!(
+            "installed {}, but failed removing the previous version at {}: {e}",
+            install_dir.display(),
+            previous.display()
+        )
+    })
+}
+
+/// Moves `staged` to `target`, first moving an existing `target` aside.
+/// Returns where the old tree went.
+fn swap_into_place(staged: &Path, target: &Path) -> Result<Option<PathBuf>, String> {
+    let previous = move_aside(target)?;
+    if let Err(e) = fs::rename(staged, target) {
+        if let Some(aside) = &previous
+            && let Err(restore) = fs::rename(aside, target)
+        {
+            return Err(format!(
+                "failed moving new install into {}: {e}; previous install left at {}: {restore}",
+                target.display(),
+                aside.display()
+            ));
+        }
+        return Err(format!(
+            "failed moving new install into {}: {e}",
+            target.display()
+        ));
+    }
+    Ok(previous)
+}
+
+/// Renames an existing `target` to a hidden sibling and returns its new path.
+fn move_aside(target: &Path) -> Result<Option<PathBuf>, String> {
+    if fs::symlink_metadata(target).is_err() {
+        return Ok(None);
+    }
+    let aside = sibling_path(target, "previous")?;
+    fs::rename(target, &aside).map_err(|e| {
+        format!(
+            "failed moving existing install {} aside (is the app running?): {e}",
+            target.display()
+        )
+    })?;
+    Ok(Some(aside))
+}
+
+fn sibling_path(path: &Path, tag: &str) -> Result<PathBuf, String> {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(format!("{} has no parent directory", path.display()));
+    };
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Ok(parent.join(format!(
+        ".{}.{tag}-{}-{nanos}",
+        name.to_string_lossy(),
+        std::process::id()
+    )))
+}
+
+/// Returns whether a sandboxed installer's exit code means it installed.
+/// Windows Installer (and setup engines following it) report success with a
+/// pending or started reboot as `ERROR_SUCCESS_REBOOT_REQUIRED` (3010) and
+/// `ERROR_SUCCESS_REBOOT_INITIATED` (1641).
+pub fn installer_succeeded(exit_code: u32) -> bool {
+    matches!(exit_code, 0 | 3010 | 1641)
+}
+
 /// Renders a default offline Ring 0 runtime profile for an installed application.
 pub fn render_installed_profile(name: &str, install_dir: &str, save_dir: &str) -> String {
     format!(
@@ -161,22 +536,22 @@ pub fn list_profiles_in(profiles_root: &Path) -> Result<Vec<crate::rpc::ProfileE
 }
 
 /// Counts regular files recursively under `dir`.
-pub fn count_files_recursive(dir: &Path) -> u64 {
-    let Ok(rd) = fs::read_dir(dir) else {
-        return 0;
-    };
+pub fn count_files(dir: &Path) -> Result<u64, String> {
+    let rd = fs::read_dir(dir).map_err(|e| format!("failed reading {}: {e}", dir.display()))?;
     let mut total = 0u64;
-    for entry in rd.flatten() {
+    for entry in rd {
+        let entry = entry.map_err(|e| format!("failed reading {}: {e}", dir.display()))?;
         let p = entry.path();
-        if let Ok(meta) = entry.metadata() {
-            if meta.is_dir() {
-                total += count_files_recursive(&p);
-            } else if meta.is_file() {
-                total += 1;
-            }
+        let meta = entry
+            .metadata()
+            .map_err(|e| format!("failed reading {}: {e}", p.display()))?;
+        if meta.is_dir() {
+            total += count_files(&p)?;
+        } else if meta.is_file() {
+            total += 1;
         }
     }
-    total
+    Ok(total)
 }
 
 fn escape_toml(s: &str) -> String {
@@ -184,312 +559,7 @@ fn escape_toml(s: &str) -> String {
 }
 
 #[cfg(windows)]
-pub mod win {
-    use std::ffi::c_void;
-    use std::fs;
-    use std::path::{Path, PathBuf};
-    use std::ptr::null_mut;
-
-    use windows_sys::Win32::Foundation::{GetLastError, LocalFree};
-    use windows_sys::Win32::Security::Authorization::{
-        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1, SE_FILE_OBJECT,
-        SetNamedSecurityInfoW,
-    };
-    use windows_sys::Win32::Security::{
-        DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, PROTECTED_DACL_SECURITY_INFORMATION,
-    };
-
-    use super::{
-        HOLT_APPS_ROOT, HOLT_PROFILES_ROOT, HOLT_SAVES_ROOT, count_files_recursive, escape_toml,
-        extract_zip_safely, render_installed_profile, validate_app_name,
-    };
-    use crate::driver::{DriverPort, to_wide_nul};
-    use crate::launcher::{create_dir_with_sddl, launch_sandboxed_with_shim};
-
-    pub struct InstallOutcome {
-        pub name: String,
-        pub method: String,
-        pub install_dir: String,
-        pub profile_path: String,
-        pub box_id_hex: Option<String>,
-        pub exit_code: u32,
-        pub files_installed: u64,
-    }
-
-    /// Runs transactional installation: fast `.zip` unpack or offline sandboxed
-    /// installer execution (with optional `holt-shim.dll`), followed by freezing
-    /// the installed app tree read-only and writing `C:\HoltProfiles\<name>.toml`.
-    pub fn install_application(
-        driver: &DriverPort,
-        caller_pid: u32,
-        name: &str,
-        source_path: &str,
-        args: &[String],
-        use_shim: bool,
-    ) -> Result<InstallOutcome, String> {
-        let app_name = validate_app_name(name)?;
-        let src = Path::new(source_path);
-        if !src.is_file() {
-            return Err(format!("installer source not found: {source_path}"));
-        }
-
-        let ro_root_sddl = "D:(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)(A;OICI;GRGX;;;WD)";
-        let low_rw_sddl = "D:(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)(A;OICI;GA;;;WD)S:(ML;OICI;NW;;;LW)";
-
-        create_dir_with_sddl(HOLT_APPS_ROOT, ro_root_sddl)?;
-        create_dir_with_sddl(HOLT_SAVES_ROOT, ro_root_sddl)?;
-        create_dir_with_sddl(HOLT_PROFILES_ROOT, ro_root_sddl)?;
-
-        let install_dir = format!(r"{HOLT_APPS_ROOT}\{app_name}");
-        let save_dir = format!(r"{HOLT_SAVES_ROOT}\{app_name}");
-        let profile_path = format!(r"{HOLT_PROFILES_ROOT}\{app_name}.toml");
-
-        create_dir_with_sddl(&install_dir, low_rw_sddl)?;
-        create_dir_with_sddl(&save_dir, low_rw_sddl)?;
-
-        let ext = src
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|s| s.to_ascii_lowercase())
-            .unwrap_or_default();
-
-        if ext == "zip" {
-            let files_installed = extract_zip_safely(src, Path::new(&install_dir))?;
-            freeze_tree_readonly(Path::new(&install_dir))?;
-            let profile_toml = render_installed_profile(&app_name, &install_dir, &save_dir);
-            fs::write(&profile_path, profile_toml)
-                .map_err(|e| format!("failed writing {profile_path}: {e}"))?;
-            return Ok(InstallOutcome {
-                name: app_name,
-                method: "zip-unpack".to_string(),
-                install_dir,
-                profile_path,
-                box_id_hex: None,
-                exit_code: 0,
-                files_installed,
-            });
-        }
-
-        // Sandboxed installer execution (`.exe` or `.msi`): offline, `DirectRw` on
-        // `install_dir`, `ReadOnly` on the installer source directory, and opt-in
-        // `holt-shim.dll` SCM stubbing if `--shim` was requested.
-        let src_dir = src
-            .parent()
-            .and_then(|p| p.to_str())
-            .ok_or_else(|| format!("installer path has no parent directory: {source_path}"))?;
-
-        let (exe_path, launch_args): (String, Vec<String>) = if ext == "msi" {
-            let mut a = vec![
-                "/i".to_string(),
-                source_path.to_string(),
-                "/qn".to_string(),
-                format!("TARGETDIR={install_dir}"),
-            ];
-            a.extend_from_slice(args);
-            (r"C:\Windows\System32\msiexec.exe".to_string(), a)
-        } else {
-            (source_path.to_string(), args.to_vec())
-        };
-
-        let shim_path: Option<PathBuf> = if use_shim {
-            let p = locate_trusted_shim_dll()?;
-            Some(p)
-        } else {
-            None
-        };
-
-        let install_profile = format!(
-            "name = \"install-{}\"\ntier = \"native\"\nnetwork = \"offline\"\nread_only_app_dir = true\napp_dir = \"{}\"\nsave_paths = [\"{}\"]\n\n[hid]\nallow_gamepads = false\n",
-            escape_toml(&app_name),
-            escape_toml(src_dir),
-            escape_toml(&install_dir),
-        );
-
-        let outcome = launch_sandboxed_with_shim(
-            driver,
-            caller_pid,
-            &install_profile,
-            &exe_path,
-            &launch_args,
-            Some(&install_dir),
-            true,
-            shim_path.as_deref(),
-        )?;
-
-        let exit_code = outcome.exit_code.unwrap_or(1);
-        let box_id_hex = crate::rpc::format_box_id(&outcome.box_id);
-        let files_installed = count_files_recursive(Path::new(&install_dir));
-
-        if exit_code == 0 {
-            freeze_tree_readonly(Path::new(&install_dir))?;
-            let profile_toml = render_installed_profile(&app_name, &install_dir, &save_dir);
-            fs::write(&profile_path, profile_toml)
-                .map_err(|e| format!("failed writing {profile_path}: {e}"))?;
-        }
-
-        Ok(InstallOutcome {
-            name: app_name,
-            method: if use_shim {
-                "sandbox-shim".to_string()
-            } else {
-                "sandbox".to_string()
-            },
-            install_dir,
-            profile_path,
-            box_id_hex: Some(box_id_hex),
-            exit_code,
-            files_installed,
-        })
-    }
-
-    fn locate_trusted_shim_dll() -> Result<PathBuf, String> {
-        let exe = std::env::current_exe()
-            .map_err(|e| format!("failed resolving holt-svc binary path: {e}"))?;
-        let dir = exe
-            .parent()
-            .ok_or_else(|| "holt-svc path has no parent directory".to_string())?;
-        let candidate = dir.join("holt_shim.dll");
-        if candidate.is_file() {
-            return Ok(candidate);
-        }
-        let alt = dir.join("holt-shim.dll");
-        if alt.is_file() {
-            return Ok(alt);
-        }
-        Err(format!(
-            "holt-shim DLL not found alongside holt-svc.exe in {}",
-            dir.display()
-        ))
-    }
-
-    /// Replaces the DACL on `root` (and all inherited descendants) with a
-    /// Read-Only policy for non-administrators so future `holt run` executions
-    /// cannot mutate installed binaries.
-    fn freeze_tree_readonly(root: &Path) -> Result<(), String> {
-        let sddl = to_wide_nul("D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)(A;OICI;GRGX;;;WD)");
-        let mut sd: *mut c_void = null_mut();
-        // SAFETY: Valid NUL-terminated SDDL string; freed via `LocalFree`.
-        if unsafe {
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                sddl.as_ptr(),
-                SDDL_REVISION_1,
-                &mut sd,
-                null_mut(),
-            )
-        } == 0
-            || sd.is_null()
-        {
-            return Err(format!(
-                "ConvertStringSecurityDescriptorToSecurityDescriptorW failed: Win32 error {}",
-                unsafe { GetLastError() }
-            ));
-        }
-
-        let mut dacl_present = 0i32;
-        let mut dacl_defaulted = 0i32;
-        let mut dacl = null_mut();
-        // SAFETY: Extracts DACL pointer owned by `sd`.
-        let ok = unsafe {
-            GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl, &mut dacl_defaulted)
-        };
-        if ok == 0 || dacl_present == 0 {
-            let err = unsafe { GetLastError() };
-            unsafe { LocalFree(sd) };
-            return Err(format!(
-                "GetSecurityDescriptorDacl failed: Win32 error {err}"
-            ));
-        }
-
-        let mut path_wide = to_wide_nul(&root.to_string_lossy());
-        // SAFETY: Applies protected Read-Only DACL onto the installed directory tree.
-        let rc = unsafe {
-            SetNamedSecurityInfoW(
-                path_wide.as_mut_ptr(),
-                SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                null_mut(),
-                null_mut(),
-                dacl,
-                null_mut(),
-            )
-        };
-        // SAFETY: Frees SDDL security descriptor.
-        unsafe { LocalFree(sd) };
-        if rc != 0 {
-            return Err(format!(
-                "SetNamedSecurityInfoW({}) failed: Win32 error {rc}",
-                root.display()
-            ));
-        }
-        Ok(())
-    }
-}
+pub mod win;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::path::PathBuf;
-    use std::time::{SystemTime, UNIX_EPOCH};
-    use zip::write::SimpleFileOptions;
-
-    fn temp_dir(tag: &str) -> PathBuf {
-        let ns = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let p = std::env::temp_dir().join(format!("holt-installer-{tag}-{ns}"));
-        fs::create_dir_all(&p).unwrap();
-        p
-    }
-
-    #[test]
-    fn validates_app_names_and_rejects_traversal_and_reserved() {
-        assert_eq!(validate_app_name("my_game-1").unwrap(), "my_game-1");
-        assert!(validate_app_name("").is_err());
-        assert!(validate_app_name("../evil").is_err());
-        assert!(validate_app_name("CON").is_err());
-        assert!(validate_app_name("foo/bar").is_err());
-    }
-
-    #[test]
-    fn unpacks_valid_zip_and_rejects_zip_slip() {
-        let dir = temp_dir("zip");
-        let good_zip = dir.join("app.zip");
-        {
-            let f = File::create(&good_zip).unwrap();
-            let mut zw = zip::ZipWriter::new(f);
-            zw.start_file("bin/app.txt", SimpleFileOptions::default())
-                .unwrap();
-            zw.write_all(b"hello-holt").unwrap();
-            zw.finish().unwrap();
-        }
-        let dest = dir.join("out");
-        let count = extract_zip_safely(&good_zip, &dest).unwrap();
-        assert_eq!(count, 1);
-        assert_eq!(
-            fs::read_to_string(dest.join("bin").join("app.txt")).unwrap(),
-            "hello-holt"
-        );
-
-        let evil_zip = dir.join("evil.zip");
-        {
-            let f = File::create(&evil_zip).unwrap();
-            let mut zw = zip::ZipWriter::new(f);
-            zw.start_file("../escape.txt", SimpleFileOptions::default())
-                .unwrap();
-            zw.write_all(b"nope").unwrap();
-            zw.finish().unwrap();
-        }
-        let err = extract_zip_safely(&evil_zip, &dir.join("out2")).unwrap_err();
-        assert!(err.contains("traversal"));
-
-        let profile = render_installed_profile("demo", r"C:\HoltApps\demo", r"C:\HoltSaves\demo");
-        let parsed = holt_policy::Profile::from_toml(&profile).unwrap();
-        assert_eq!(parsed.name, "demo");
-        assert!(parsed.read_only_app_dir);
-        assert_eq!(parsed.app_dir.as_deref(), Some(r"C:\HoltApps\demo"));
-        assert_eq!(parsed.save_paths, vec![r"C:\HoltSaves\demo".to_string()]);
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-}
+mod tests;

@@ -1,28 +1,211 @@
 //! Host HID device enumeration and gamepad allowlist builder backed by `holt-hid`.
 
+use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
 
-use holt_hid::{Classification, DeviceId, classify_descriptor};
+use holt_hid::{Classification, DeviceId, ParsedUsageEntry, classify_parsed_collections};
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
-    DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, SP_DEVICE_INTERFACE_DATA,
+    CM_NOTIFY_ACTION, CM_NOTIFY_ACTION_DEVICEINTERFACEARRIVAL,
+    CM_NOTIFY_ACTION_DEVICEINTERFACEREMOVAL, CM_NOTIFY_EVENT_DATA, CM_NOTIFY_FILTER,
+    CM_NOTIFY_FILTER_TYPE_DEVICEINTERFACE, CM_Register_Notification, CM_Unregister_Notification,
+    DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, HCMNOTIFICATION, SP_DEVICE_INTERFACE_DATA,
     SP_DEVICE_INTERFACE_DETAIL_DATA_W, SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInterfaces,
     SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW,
 };
 use windows_sys::Win32::Devices::HumanInterfaceDevice::{
-    HIDD_ATTRIBUTES, HIDP_CAPS, HidD_FreePreparsedData, HidD_GetAttributes, HidD_GetHidGuid,
-    HidD_GetPreparsedData, HidP_GetCaps,
+    GUID_DEVINTERFACE_HID, HIDD_ATTRIBUTES, HIDP_BUTTON_CAPS, HIDP_CAPS, HIDP_LINK_COLLECTION_NODE,
+    HIDP_REPORT_TYPE, HIDP_VALUE_CAPS, HidD_FreePreparsedData, HidD_GetAttributes, HidD_GetHidGuid,
+    HidD_GetPreparsedData, HidP_Feature, HidP_GetButtonCaps, HidP_GetCaps,
+    HidP_GetLinkCollectionNodes, HidP_GetValueCaps, HidP_Input, HidP_Output,
 };
-use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, QueryDosDeviceW,
 };
 
-use crate::driver::to_wide_nul;
+use crate::box_registry::BoxRegistry;
+use crate::driver::{DriverPort, to_wide_nul};
+use crate::security::HandleGuard;
 
-/// Enumerates active Windows HID interfaces, classifies each top-level collection
-/// through `holt-hid`, and returns canonical `\Device\...` NT paths for verified
-/// gamepads/joysticks (excluding keyboards, mice, and FIDO2 tokens).
+const HOTPLUG_DEBOUNCE: Duration = Duration::from_millis(100);
+
+#[derive(Default)]
+struct HotplugSignal {
+    dirty: bool,
+    stop: bool,
+}
+
+/// Watches `GUID_DEVINTERFACE_HID` arrival/removal notifications via
+/// `CM_Register_Notification` and pushes refreshed gamepad allowlists on a
+/// debounced worker thread to all active boxes with `allow_gamepads = true`.
+pub struct HidHotplugWatcher {
+    notify_handle: HCMNOTIFICATION,
+    ctx_ptr: *const (Mutex<HotplugSignal>, Condvar),
+    signal: Arc<(Mutex<HotplugSignal>, Condvar)>,
+    worker: Option<JoinHandle<()>>,
+}
+
+// SAFETY: `notify_handle` and `ctx_ptr` are synchronized via `CM_Unregister_Notification` on drop.
+unsafe impl Send for HidHotplugWatcher {}
+// SAFETY: Watcher state is immutable until `Drop`.
+unsafe impl Sync for HidHotplugWatcher {}
+
+impl HidHotplugWatcher {
+    pub fn start(driver: Arc<DriverPort>, boxes: Arc<BoxRegistry>) -> Result<Self, String> {
+        let signal = Arc::new((Mutex::new(HotplugSignal::default()), Condvar::new()));
+        let worker_signal = Arc::clone(&signal);
+        let worker = std::thread::spawn(move || {
+            run_hotplug_worker(&worker_signal, &driver, &boxes);
+        });
+
+        let mut filter: CM_NOTIFY_FILTER = unsafe { zeroed() };
+        filter.cbSize = size_of::<CM_NOTIFY_FILTER>() as u32;
+        filter.FilterType = CM_NOTIFY_FILTER_TYPE_DEVICEINTERFACE;
+        filter.u.DeviceInterface.ClassGuid = GUID_DEVINTERFACE_HID;
+
+        let ctx_ptr = Arc::into_raw(Arc::clone(&signal));
+        let mut notify_handle: HCMNOTIFICATION = null_mut();
+        // SAFETY: Registers process-wide HID device interface PnP callback;
+        // `ctx_ptr` stays valid until `CM_Unregister_Notification` returns in `Drop`.
+        let cr = unsafe {
+            CM_Register_Notification(
+                &filter,
+                ctx_ptr.cast(),
+                Some(on_hid_pnp_event),
+                &mut notify_handle,
+            )
+        };
+        if cr != 0 || notify_handle.is_null() {
+            // SAFETY: Registration failed; reclaim `ctx_ptr` and stop worker thread.
+            unsafe { drop(Arc::from_raw(ctx_ptr)) };
+            if let Ok(mut guard) = signal.0.lock() {
+                guard.stop = true;
+                signal.1.notify_one();
+            }
+            let _ = worker.join();
+            return Err(format!(
+                "CM_Register_Notification(HID) failed: CONFIGRET {cr}"
+            ));
+        }
+
+        Ok(Self {
+            notify_handle,
+            ctx_ptr,
+            signal,
+            worker: Some(worker),
+        })
+    }
+}
+
+impl Drop for HidHotplugWatcher {
+    fn drop(&mut self) {
+        if !self.notify_handle.is_null() {
+            // SAFETY: Waits for any running callback before freeing `ctx_ptr`.
+            unsafe { CM_Unregister_Notification(self.notify_handle) };
+            self.notify_handle = null_mut();
+        }
+        if !self.ctx_ptr.is_null() {
+            // SAFETY: Paired with `Arc::into_raw` in `start` after unregistration completed.
+            unsafe { drop(Arc::from_raw(self.ctx_ptr)) };
+            self.ctx_ptr = null();
+        }
+        if let Ok(mut guard) = self.signal.0.lock() {
+            guard.stop = true;
+            self.signal.1.notify_one();
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+unsafe extern "system" fn on_hid_pnp_event(
+    _hnotify: HCMNOTIFICATION,
+    context: *const c_void,
+    action: CM_NOTIFY_ACTION,
+    _event_data: *const CM_NOTIFY_EVENT_DATA,
+    _event_data_size: u32,
+) -> u32 {
+    if (action == CM_NOTIFY_ACTION_DEVICEINTERFACEARRIVAL
+        || action == CM_NOTIFY_ACTION_DEVICEINTERFACEREMOVAL)
+        && !context.is_null()
+    {
+        // SAFETY: `context` points to a live `Arc` until `CM_Unregister_Notification` finishes.
+        let signal = unsafe { &*(context.cast::<(Mutex<HotplugSignal>, Condvar)>()) };
+        if let Ok(mut guard) = signal.0.lock() {
+            guard.dirty = true;
+            signal.1.notify_one();
+        }
+    }
+    0
+}
+
+fn run_hotplug_worker(
+    signal: &(Mutex<HotplugSignal>, Condvar),
+    driver: &DriverPort,
+    boxes: &BoxRegistry,
+) {
+    loop {
+        {
+            let Ok(mut guard) = signal.0.lock() else {
+                return;
+            };
+            while !guard.dirty && !guard.stop {
+                let Ok(next) = signal.1.wait(guard) else {
+                    return;
+                };
+                guard = next;
+            }
+            if guard.stop {
+                return;
+            }
+        }
+
+        // Collapse rapid arrival/removal bursts before re-enumerating devices.
+        std::thread::sleep(HOTPLUG_DEBOUNCE);
+
+        {
+            let Ok(mut guard) = signal.0.lock() else {
+                return;
+            };
+            if guard.stop {
+                return;
+            }
+            guard.dirty = false;
+        }
+
+        let target_boxes = boxes.active_gamepad_box_ids();
+        if target_boxes.is_empty() {
+            continue;
+        }
+        let allowed = enumerate_allowed_gamepads();
+        for box_id in target_boxes {
+            if let Err(e) = driver.update_hid_allowlist(box_id, &allowed) {
+                eprintln!("[holt-svc] HID hot-plug allowlist refresh failed: {e}");
+            }
+        }
+    }
+}
+
+struct PreparsedGuard(isize);
+
+impl Drop for PreparsedGuard {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            // SAFETY: Frees preparsed data allocated by `HidD_GetPreparsedData`.
+            unsafe { HidD_FreePreparsedData(self.0) };
+        }
+    }
+}
+
+/// Enumerates active Windows HID interfaces, validates every collection and
+/// Input/Output/Feature capability through `holt-hid`, and returns canonical
+/// `\Device\...` NT paths for verified gamepads/joysticks (excluding keyboards,
+/// mice, system control devices, and FIDO2 tokens).
 pub fn enumerate_allowed_gamepads() -> Vec<String> {
     let mut hid_guid = unsafe { zeroed() };
     // SAFETY: Standard Win32 HID class GUID query.
@@ -132,42 +315,51 @@ fn inspect_hid_interface(path_wide: &[u16]) -> Option<String> {
     if handle == INVALID_HANDLE_VALUE || handle.is_null() {
         return None;
     }
+    let _handle_guard = HandleGuard(handle);
 
     let mut attrs: HIDD_ATTRIBUTES = unsafe { zeroed() };
     attrs.Size = size_of::<HIDD_ATTRIBUTES>() as u32;
     // SAFETY: Valid HID handle and initialized `HIDD_ATTRIBUTES`.
-    let has_attrs = unsafe { HidD_GetAttributes(handle, &mut attrs) } != 0;
-
-    let mut preparsed = 0isize;
-    // SAFETY: Valid HID handle; freed via `HidD_FreePreparsedData` if non-zero.
-    let has_preparsed = unsafe { HidD_GetPreparsedData(handle, &mut preparsed) } != 0;
-    let mut caps: HIDP_CAPS = unsafe { zeroed() };
-    let has_caps = if has_preparsed && preparsed != 0 {
-        // SAFETY: Valid preparsed data handle from `HidD_GetPreparsedData`.
-        let st = unsafe { HidP_GetCaps(preparsed, &mut caps) };
-        // SAFETY: Frees preparsed data allocated by `HidD_GetPreparsedData`.
-        unsafe { HidD_FreePreparsedData(preparsed) };
-        st >= 0
-    } else {
-        false
-    };
-
-    // SAFETY: Closes owned HID query handle.
-    unsafe { CloseHandle(handle) };
-
-    if !has_attrs || !has_caps {
+    if unsafe { HidD_GetAttributes(handle, &mut attrs) } == 0 {
         return None;
     }
 
-    // Synthesize a minimal canonical HID top-level collection descriptor from the
-    // kernel-parsed `HIDP_CAPS` so all allow/deny policy runs through `holt-hid`.
-    let desc = encode_collection_descriptor(caps.UsagePage, caps.Usage);
+    let mut preparsed = 0isize;
+    // SAFETY: Valid HID handle; freed on drop by `PreparsedGuard`.
+    if unsafe { HidD_GetPreparsedData(handle, &mut preparsed) } == 0 || preparsed == 0 {
+        return None;
+    }
+    let _preparsed_guard = PreparsedGuard(preparsed);
+
+    let mut caps: HIDP_CAPS = unsafe { zeroed() };
+    // SAFETY: Valid preparsed data handle from `HidD_GetPreparsedData`.
+    if unsafe { HidP_GetCaps(preparsed, &mut caps) } < 0 {
+        return None;
+    }
+
+    let link_nodes = collect_link_nodes(preparsed, caps.NumberLinkCollectionNodes)?;
+    let mut entries = Vec::new();
+    for (rtype, count) in [
+        (HidP_Input, caps.NumberInputButtonCaps),
+        (HidP_Output, caps.NumberOutputButtonCaps),
+        (HidP_Feature, caps.NumberFeatureButtonCaps),
+    ] {
+        collect_button_caps(preparsed, rtype, count, &mut entries)?;
+    }
+    for (rtype, count) in [
+        (HidP_Input, caps.NumberInputValueCaps),
+        (HidP_Output, caps.NumberOutputValueCaps),
+        (HidP_Feature, caps.NumberFeatureValueCaps),
+    ] {
+        collect_value_caps(preparsed, rtype, count, &mut entries)?;
+    }
+
     let ids = DeviceId {
         vid: attrs.VendorID,
         pid: attrs.ProductID,
     };
     if !matches!(
-        classify_descriptor(&desc, Some(ids)),
+        classify_parsed_collections(caps.UsagePage, caps.Usage, &link_nodes, &entries, Some(ids)),
         Classification::Allow(_)
     ) {
         return None;
@@ -176,24 +368,94 @@ fn inspect_hid_interface(path_wide: &[u16]) -> Option<String> {
     resolve_interface_to_nt_path(path_wide)
 }
 
-/// Encodes a canonical HID descriptor fragment for `(usage_page, usage)` with
-/// `Collection (Application)` and `End Collection`.
-fn encode_collection_descriptor(usage_page: u16, usage: u16) -> Vec<u8> {
-    let mut out = Vec::with_capacity(12);
-    if usage_page <= 0xFF {
-        out.extend_from_slice(&[0x05, usage_page as u8]);
-    } else {
-        out.push(0x06);
-        out.extend_from_slice(&usage_page.to_le_bytes());
+fn collect_link_nodes(preparsed: isize, count: u16) -> Option<Vec<(u16, u16)>> {
+    if count == 0 {
+        return None;
     }
-    if usage <= 0xFF {
-        out.extend_from_slice(&[0x09, usage as u8]);
-    } else {
-        out.push(0x0A);
-        out.extend_from_slice(&usage.to_le_bytes());
+    let mut nodes: Vec<HIDP_LINK_COLLECTION_NODE> = vec![unsafe { zeroed() }; count as usize];
+    let mut len = count as u32;
+    // SAFETY: `nodes` is sized to `count` entries matching `len`.
+    if unsafe { HidP_GetLinkCollectionNodes(nodes.as_mut_ptr(), &mut len, preparsed) } < 0 {
+        return None;
     }
-    out.extend_from_slice(&[0xA1, 0x01, 0xC0]);
-    out
+    let actual = (len as usize).min(nodes.len());
+    let mut out = Vec::with_capacity(actual);
+    for node in &nodes[..actual] {
+        out.push((node.LinkUsagePage, node.LinkUsage));
+    }
+    Some(out)
+}
+
+fn collect_button_caps(
+    preparsed: isize,
+    report_type: HIDP_REPORT_TYPE,
+    count: u16,
+    out: &mut Vec<ParsedUsageEntry>,
+) -> Option<()> {
+    if count == 0 {
+        return Some(());
+    }
+    let mut caps: Vec<HIDP_BUTTON_CAPS> = vec![unsafe { zeroed() }; count as usize];
+    let mut len = count;
+    // SAFETY: `caps` is sized to `count` entries matching `len`.
+    if unsafe { HidP_GetButtonCaps(report_type, caps.as_mut_ptr(), &mut len, preparsed) } < 0 {
+        return None;
+    }
+    let actual = (len as usize).min(caps.len());
+    for cap in &caps[..actual] {
+        // SAFETY: `IsRange != 0` selects `Range`, otherwise `NotRange`.
+        let (usage_min, usage_max) = unsafe {
+            if cap.IsRange != 0 {
+                (cap.Anonymous.Range.UsageMin, cap.Anonymous.Range.UsageMax)
+            } else {
+                (cap.Anonymous.NotRange.Usage, cap.Anonymous.NotRange.Usage)
+            }
+        };
+        out.push(ParsedUsageEntry {
+            usage_page: cap.UsagePage,
+            link_usage_page: cap.LinkUsagePage,
+            link_usage: cap.LinkUsage,
+            usage_min,
+            usage_max,
+        });
+    }
+    Some(())
+}
+
+fn collect_value_caps(
+    preparsed: isize,
+    report_type: HIDP_REPORT_TYPE,
+    count: u16,
+    out: &mut Vec<ParsedUsageEntry>,
+) -> Option<()> {
+    if count == 0 {
+        return Some(());
+    }
+    let mut caps: Vec<HIDP_VALUE_CAPS> = vec![unsafe { zeroed() }; count as usize];
+    let mut len = count;
+    // SAFETY: `caps` is sized to `count` entries matching `len`.
+    if unsafe { HidP_GetValueCaps(report_type, caps.as_mut_ptr(), &mut len, preparsed) } < 0 {
+        return None;
+    }
+    let actual = (len as usize).min(caps.len());
+    for cap in &caps[..actual] {
+        // SAFETY: `IsRange != 0` selects `Range`, otherwise `NotRange`.
+        let (usage_min, usage_max) = unsafe {
+            if cap.IsRange != 0 {
+                (cap.Anonymous.Range.UsageMin, cap.Anonymous.Range.UsageMax)
+            } else {
+                (cap.Anonymous.NotRange.Usage, cap.Anonymous.NotRange.Usage)
+            }
+        };
+        out.push(ParsedUsageEntry {
+            usage_page: cap.UsagePage,
+            link_usage_page: cap.LinkUsagePage,
+            link_usage: cap.LinkUsage,
+            usage_min,
+            usage_max,
+        });
+    }
+    Some(())
 }
 
 fn resolve_interface_to_nt_path(path_wide: &[u16]) -> Option<String> {

@@ -8,40 +8,49 @@
 //! (`holt-svc.exe --desktop-host ...`) to create and hold the desktop inside the
 //! interactive session's `WinSta0`.
 
-use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
+use std::sync::mpsc;
+use std::thread::JoinHandle;
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0,
-};
-use windows_sys::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::{
-    DuplicateTokenEx, GetTokenInformation, SECURITY_ATTRIBUTES, SecurityIdentification,
-    SetTokenInformation, TOKEN_ALL_ACCESS, TokenPrimary, TokenSessionId,
+    DuplicateTokenEx, SECURITY_ATTRIBUTES, SecurityIdentification, SetTokenInformation,
+    TOKEN_ALL_ACCESS, TokenPrimary, TokenSessionId,
 };
 use windows_sys::Win32::System::StationsAndDesktops::{
-    CloseDesktop, CreateDesktopW, GetProcessWindowStation, HDESK, OpenWindowStationW,
-    SetProcessWindowStation,
+    CloseDesktop, CloseWindowStation, CreateDesktopW, GetProcessWindowStation, HDESK, HWINSTA,
+    OpenDesktopW, OpenWindowStationW, SetProcessWindowStation, SetThreadDesktop, SwitchDesktop,
 };
 use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CreateEventW, CreateProcessAsUserW, EVENT_ALL_ACCESS, GetCurrentProcess,
-    INFINITE, OpenEventW, OpenProcessToken, PROCESS_INFORMATION, STARTUPINFOW, SetEvent,
-    TerminateProcess, WaitForMultipleObjects, WaitForSingleObject,
+    GetCurrentThreadId, INFINITE, OpenEventW, OpenProcessToken, PROCESS_INFORMATION, STARTUPINFOW,
+    SetEvent, TerminateProcess, WaitForMultipleObjects, WaitForSingleObject,
+};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    MOD_ALT, MOD_CONTROL, RegisterHotKey, UnregisterHotKey, VK_HOME,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetMessageW, MSG, PostThreadMessageW, WM_HOTKEY, WM_QUIT,
 };
 
 use crate::driver::to_wide_nul;
+use crate::security::{HandleGuard, sddl_to_sd};
 
 const WINSTA_ALL_ACCESS: u32 = 0x000F_037F;
 const DESKTOP_ALL_ACCESS: u32 = 0x000F_01FF;
+const DESKTOP_SWITCHDESKTOP_ACCESS: u32 = 0x0100;
+const RETURN_HOTKEY_ID: i32 = 1;
 
 /// Owned isolated desktop handle (local `HDESK` or Session-N holder process)
-/// closed automatically when its `ActiveBox` drops.
+/// closed automatically when its `ActiveBox` drops, returning display focus
+/// to `WinSta0\Default`.
 pub struct IsolatedDesktop {
     pub desktop_spec: String,
     local_handle: HDESK,
+    watcher: Option<DesktopSwitchWatcher>,
     stop_event: HANDLE,
     holder_process: HANDLE,
 }
@@ -51,12 +60,13 @@ unsafe impl Send for IsolatedDesktop {}
 
 impl Drop for IsolatedDesktop {
     fn drop(&mut self) {
+        drop(self.watcher.take());
         if !self.local_handle.is_null() {
-            // SAFETY: Closes owned `HDESK`.
+            // SAFETY: Closes owned `HDESK` after watcher switched back to Default.
             unsafe { CloseDesktop(self.local_handle) };
         }
         if !self.stop_event.is_null() && self.stop_event != INVALID_HANDLE_VALUE {
-            // SAFETY: Signals the Session-N desktop holder to close its `HDESK` and exit.
+            // SAFETY: Signals the Session-N desktop holder to switch back to Default and exit.
             unsafe {
                 SetEvent(self.stop_event);
                 CloseHandle(self.stop_event);
@@ -74,6 +84,117 @@ impl Drop for IsolatedDesktop {
     }
 }
 
+/// Switches the active interactive display to `hdesk`, registers `Ctrl+Alt+Home`
+/// as a trusted host-side return hotkey to `WinSta0\Default`, and guarantees
+/// automatic switch-back to `WinSta0\Default` when dropped.
+struct DesktopSwitchWatcher {
+    thread_id: u32,
+    join: Option<JoinHandle<()>>,
+}
+
+impl DesktopSwitchWatcher {
+    fn start(hdesk: HDESK) -> Option<Self> {
+        let raw_desk = hdesk as usize;
+        let (tx, rx) = mpsc::sync_channel(1);
+        let join = std::thread::spawn(move || {
+            let desk = raw_desk as HDESK;
+            // SAFETY: Queries Win32 thread id so drop can post `WM_QUIT`.
+            let tid = unsafe { GetCurrentThreadId() };
+            let _ = tx.send(tid);
+            run_desktop_switch_loop(desk);
+        });
+        let thread_id = rx.recv().ok()?;
+        Some(Self {
+            thread_id,
+            join: Some(join),
+        })
+    }
+}
+
+impl Drop for DesktopSwitchWatcher {
+    fn drop(&mut self) {
+        if self.thread_id != 0 {
+            // SAFETY: Wakes `GetMessageW` in the desktop watcher thread to switch back and exit.
+            unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0) };
+        }
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+fn run_desktop_switch_loop(hdesk: HDESK) {
+    let default_name = to_wide_nul("Default");
+    // SAFETY: Opens interactive `WinSta0\Default` for return switching.
+    let default_desk =
+        unsafe { OpenDesktopW(default_name.as_ptr(), 0, 0, DESKTOP_SWITCHDESKTOP_ACCESS) };
+    if default_desk.is_null() {
+        eprintln!(
+            "[holt-svc] SwitchDesktop skipped (non-interactive session or no Default desktop: {})",
+            unsafe { GetLastError() }
+        );
+        return;
+    }
+
+    struct ReturnDefaultGuard(HDESK);
+    impl Drop for ReturnDefaultGuard {
+        fn drop(&mut self) {
+            // SAFETY: Always restores `WinSta0\Default` and closes its handle on exit.
+            unsafe {
+                SwitchDesktop(self.0);
+                CloseDesktop(self.0);
+            }
+        }
+    }
+    let _default_guard = ReturnDefaultGuard(default_desk);
+
+    // SAFETY: Binds this dedicated watcher thread to `HoltDesk_*` so the return
+    // hotkey is active while the isolated desktop has display focus.
+    if unsafe { SetThreadDesktop(hdesk) } == 0 {
+        eprintln!(
+            "[holt-svc] SetThreadDesktop failed (non-interactive session): {}",
+            unsafe { GetLastError() }
+        );
+        return;
+    }
+
+    // SAFETY: Registers `Ctrl+Alt+Home` on the watcher thread inside `HoltDesk_*`.
+    let hotkey_ok = unsafe {
+        RegisterHotKey(
+            null_mut(),
+            RETURN_HOTKEY_ID,
+            MOD_CONTROL | MOD_ALT,
+            VK_HOME as u32,
+        )
+    } != 0;
+
+    // SAFETY: Switches the interactive display to `HoltDesk_*`.
+    if unsafe { SwitchDesktop(hdesk) } == 0 {
+        eprintln!(
+            "[holt-svc] SwitchDesktop(HoltDesk) skipped: Win32 error {}",
+            unsafe { GetLastError() }
+        );
+        if hotkey_ok {
+            unsafe { UnregisterHotKey(null_mut(), RETURN_HOTKEY_ID) };
+        }
+        return;
+    }
+
+    let mut msg: MSG = unsafe { zeroed() };
+    // SAFETY: Processes `WM_HOTKEY` (`Ctrl+Alt+Home`) and `WM_QUIT`.
+    while unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) } > 0 {
+        if msg.message == WM_HOTKEY && msg.wParam == RETURN_HOTKEY_ID as usize {
+            // SAFETY: Switches user back to `WinSta0\Default` on demand.
+            unsafe { SwitchDesktop(default_desk) };
+        }
+    }
+
+    if hotkey_ok {
+        // SAFETY: Unregisters hotkey before thread exits and `_default_guard` restores Default.
+        unsafe { UnregisterHotKey(null_mut(), RETURN_HOTKEY_ID) };
+    }
+}
+
 /// Entrypoint for `holt-svc.exe --desktop-host <desk> <owner_sid> <ready_event> <stop_event>`.
 pub fn run_desktop_host(
     desk_name: &str,
@@ -82,6 +203,7 @@ pub fn run_desktop_host(
     stop_event_name: &str,
 ) -> Result<(), String> {
     let hdesk = create_desktop_in_current_session(desk_name, owner_sid)?;
+    let watcher = DesktopSwitchWatcher::start(hdesk);
 
     let ready_w = to_wide_nul(ready_event_name);
     let stop_w = to_wide_nul(stop_event_name);
@@ -103,7 +225,8 @@ pub fn run_desktop_host(
             CloseHandle(stop_ev);
         }
     }
-    // SAFETY: Closes owned desktop handle on teardown.
+    drop(watcher);
+    // SAFETY: Closes owned desktop handle on teardown after returning to Default.
     unsafe { CloseDesktop(hdesk) };
     Ok(())
 }
@@ -122,9 +245,11 @@ pub fn create_isolated_desktop(
     let my_session = current_process_session_id()?;
     if my_session == target_session {
         let hdesk = create_desktop_in_current_session(&desk_name, owner_sid)?;
+        let watcher = DesktopSwitchWatcher::start(hdesk);
         return Ok(IsolatedDesktop {
             desktop_spec,
             local_handle: hdesk,
+            watcher,
             stop_event: null_mut(),
             holder_process: null_mut(),
         });
@@ -189,9 +314,29 @@ pub fn create_isolated_desktop(
     Ok(IsolatedDesktop {
         desktop_spec,
         local_handle: null_mut(),
+        watcher: None,
         stop_event: stop_ev,
         holder_process: holder_proc,
     })
+}
+
+struct WinStaGuard {
+    opened: HWINSTA,
+    prev: HWINSTA,
+    switched: bool,
+}
+
+impl Drop for WinStaGuard {
+    fn drop(&mut self) {
+        if self.switched && !self.prev.is_null() {
+            // SAFETY: Restores prior WindowStation.
+            unsafe { SetProcessWindowStation(self.prev) };
+        }
+        if !self.opened.is_null() {
+            // SAFETY: Closes WindowStation handle acquired via `OpenWindowStationW`.
+            unsafe { CloseWindowStation(self.opened) };
+        }
+    }
 }
 
 fn create_desktop_in_current_session(desk_name: &str, owner_sid: &str) -> Result<HDESK, String> {
@@ -200,38 +345,38 @@ fn create_desktop_in_current_session(desk_name: &str, owner_sid: &str) -> Result
     let prev_winsta = unsafe { GetProcessWindowStation() };
     // SAFETY: Opens `WinSta0` in the current session.
     let interactive_winsta = unsafe { OpenWindowStationW(winsta0.as_ptr(), 0, WINSTA_ALL_ACCESS) };
-    let switched = if !interactive_winsta.is_null() {
-        // SAFETY: Attaches process to `WinSta0` for desktop creation.
-        unsafe { SetProcessWindowStation(interactive_winsta) != 0 }
-    } else {
-        false
+    if interactive_winsta.is_null() {
+        return Err(format!(
+            "OpenWindowStationW(WinSta0) failed: Win32 error {}",
+            unsafe { GetLastError() }
+        ));
+    }
+    let mut winsta_guard = WinStaGuard {
+        opened: interactive_winsta,
+        prev: prev_winsta,
+        switched: false,
     };
+    // SAFETY: Attaches process to `WinSta0` for desktop creation.
+    if unsafe { SetProcessWindowStation(interactive_winsta) } == 0 {
+        return Err(format!(
+            "SetProcessWindowStation(WinSta0) failed: Win32 error {}",
+            unsafe { GetLastError() }
+        ));
+    }
+    winsta_guard.switched = true;
 
-    let sddl = to_wide_nul(&format!(
-        "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{owner_sid})S:(ML;;NW;;;LW)"
-    ));
-    let mut sd: *mut c_void = null_mut();
-    // SAFETY: Converts static SDDL string into a security descriptor freed via `LocalFree`.
-    let sd_ok = unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            sddl.as_ptr(),
-            SDDL_REVISION_1,
-            &mut sd,
-            null_mut(),
-        )
-    };
-    let sa = if sd_ok != 0 && !sd.is_null() {
-        Some(SECURITY_ATTRIBUTES {
-            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: sd,
-            bInheritHandle: 0,
-        })
-    } else {
-        None
+    let sd = sddl_to_sd(
+        &format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{owner_sid})S:(ML;;NW;;;LW)"),
+        desk_name,
+    )?;
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd.0,
+        bInheritHandle: 0,
     };
 
     let desk_wide = to_wide_nul(desk_name);
-    // SAFETY: Creates isolated desktop inside the session's `WinSta0`.
+    // SAFETY: Creates isolated desktop inside the session's `WinSta0` with an explicit SD.
     let hdesk = unsafe {
         CreateDesktopW(
             desk_wide.as_ptr(),
@@ -239,23 +384,13 @@ fn create_desktop_in_current_session(desk_name: &str, owner_sid: &str) -> Result
             null(),
             0,
             DESKTOP_ALL_ACCESS,
-            sa.as_ref().map_or(null(), |s| s as *const _),
+            &sa,
         )
     };
-    let create_err = unsafe { GetLastError() };
-
-    if !sd.is_null() {
-        // SAFETY: Frees SDDL security descriptor.
-        unsafe { LocalFree(sd) };
-    }
-    if switched && !prev_winsta.is_null() {
-        // SAFETY: Restores prior WindowStation.
-        unsafe { SetProcessWindowStation(prev_winsta) };
-    }
-
     if hdesk.is_null() {
         return Err(format!(
-            "CreateDesktopW({desk_name}) failed: Win32 error {create_err}"
+            "CreateDesktopW({desk_name}) failed: Win32 error {}",
+            unsafe { GetLastError() }
         ));
     }
     Ok(hdesk)
@@ -280,6 +415,8 @@ fn spawn_session_desktop_holder(
             unsafe { GetLastError() }
         ));
     }
+    let _my_tok_guard = HandleGuard(my_token);
+
     let mut sess_token: HANDLE = null_mut();
     // SAFETY: Duplicates primary `LocalSystem` token so we can assign `TokenSessionId`.
     let dup_ok = unsafe {
@@ -292,13 +429,13 @@ fn spawn_session_desktop_holder(
             &mut sess_token,
         )
     };
-    unsafe { CloseHandle(my_token) };
     if dup_ok == 0 || sess_token.is_null() {
         return Err(format!(
             "DuplicateTokenEx(self) failed: Win32 error {}",
             unsafe { GetLastError() }
         ));
     }
+    let _sess_tok_guard = HandleGuard(sess_token);
 
     // SAFETY: `LocalSystem` holds `SeTcbPrivilege` required to target `target_session`.
     if unsafe {
@@ -310,10 +447,9 @@ fn spawn_session_desktop_holder(
         )
     } == 0
     {
-        let err = unsafe { GetLastError() };
-        unsafe { CloseHandle(sess_token) };
         return Err(format!(
-            "SetTokenInformation(TokenSessionId={target_session}) failed: Win32 error {err}"
+            "SetTokenInformation(TokenSessionId={target_session}) failed: Win32 error {}",
+            unsafe { GetLastError() }
         ));
     }
 
@@ -341,11 +477,10 @@ fn spawn_session_desktop_holder(
             &mut pi,
         )
     };
-    let err = unsafe { GetLastError() };
-    unsafe { CloseHandle(sess_token) };
     if ok == 0 {
         return Err(format!(
-            "CreateProcessAsUserW(desktop-host) failed: Win32 error {err}"
+            "CreateProcessAsUserW(desktop-host) failed: Win32 error {}",
+            unsafe { GetLastError() }
         ));
     }
     unsafe { CloseHandle(pi.hThread) };
@@ -361,23 +496,6 @@ fn current_process_session_id() -> Result<u32, String> {
             unsafe { GetLastError() }
         ));
     }
-    let mut sess = 0u32;
-    let mut needed = 0u32;
-    let ok = unsafe {
-        GetTokenInformation(
-            token,
-            TokenSessionId,
-            (&mut sess as *mut u32).cast(),
-            size_of::<u32>() as u32,
-            &mut needed,
-        )
-    };
-    unsafe { CloseHandle(token) };
-    if ok == 0 {
-        return Err(format!(
-            "GetTokenInformation(TokenSessionId) failed: Win32 error {}",
-            unsafe { GetLastError() }
-        ));
-    }
-    Ok(sess)
+    let _tok_guard = HandleGuard(token);
+    crate::token::query_token_session_id(token)
 }
