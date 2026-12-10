@@ -76,24 +76,28 @@ impl DriverPort {
         Ok(reply)
     }
 
+    fn send_expect_status(&self, op: &str, req: &[u8]) -> Result<u32, String> {
+        let reply = self.send_raw(req, 128)?;
+        match decode_message(&reply).map_err(|e| format!("decode {op} reply failed: {e:?}"))? {
+            DecodedMessage::ReplyStatus { payload, .. } => {
+                if payload.nt_status < 0 {
+                    return Err(format!(
+                        "{op} failed: NTSTATUS 0x{:08X} (detail {})",
+                        payload.nt_status as u32, payload.detail_code
+                    ));
+                }
+                Ok(payload.detail_code)
+            }
+            other => Err(format!("unexpected {op} reply: {other:?}")),
+        }
+    }
+
     pub fn ping(&self) -> Result<u32, String> {
         let mut buf = [0u8; MessageHeader::SIZE];
         MessageHeader::new(MessageKind::Ping, self.next_seq(), 0)
             .encode(&mut buf)
             .map_err(|e| format!("encode ping failed: {e:?}"))?;
-        let reply = self.send_raw(&buf, 128)?;
-        match decode_message(&reply).map_err(|e| format!("decode ping reply failed: {e:?}"))? {
-            DecodedMessage::ReplyStatus { payload, .. } => {
-                if payload.nt_status < 0 {
-                    return Err(format!(
-                        "driver ping returned NTSTATUS 0x{:08X}",
-                        payload.nt_status as u32
-                    ));
-                }
-                Ok(payload.detail_code)
-            }
-            other => Err(format!("unexpected ping reply: {other:?}")),
-        }
+        self.send_expect_status("Ping", &buf)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -103,6 +107,7 @@ impl DriverPort {
         root_pid: u32,
         root_tid: u32,
         creation_time: u64,
+        hive_root_handle: u64,
         network_mode: NetworkMode,
         tier_mode: TierMode,
         box_root_nt: &str,
@@ -125,6 +130,7 @@ impl DriverPort {
         let reg = RegisterBoxHeader {
             box_id,
             creation_time,
+            hive_root_handle,
             root_pid,
             root_tid,
             box_root_utf16_len: root_u16.len() as u32,
@@ -145,19 +151,8 @@ impl DriverPort {
         off = MessageHeader::SIZE + RegisterBoxHeader::SIZE + root_padded;
         buf[off..off + policy_blob.len()].copy_from_slice(policy_blob);
 
-        let reply = self.send_raw(&buf, 128)?;
-        match decode_message(&reply).map_err(|e| format!("decode register reply failed: {e:?}"))? {
-            DecodedMessage::ReplyStatus { payload, .. } => {
-                if payload.nt_status < 0 {
-                    return Err(format!(
-                        "RegisterBox rejected by driver: NTSTATUS 0x{:08X} (detail {})",
-                        payload.nt_status as u32, payload.detail_code
-                    ));
-                }
-                Ok(())
-            }
-            other => Err(format!("unexpected register reply: {other:?}")),
-        }
+        self.send_expect_status("RegisterBox", &buf)?;
+        Ok(())
     }
 
     pub fn unregister_box(&self, box_id: [u8; 16]) -> Result<(), String> {
@@ -177,21 +172,8 @@ impl DriverPort {
         .encode(&mut buf[MessageHeader::SIZE..])
         .map_err(|e| format!("encode UnregisterBox failed: {e:?}"))?;
 
-        let reply = self.send_raw(&buf, 128)?;
-        match decode_message(&reply)
-            .map_err(|e| format!("decode unregister reply failed: {e:?}"))?
-        {
-            DecodedMessage::ReplyStatus { payload, .. } => {
-                if payload.nt_status < 0 {
-                    return Err(format!(
-                        "UnregisterBox returned NTSTATUS 0x{:08X}",
-                        payload.nt_status as u32
-                    ));
-                }
-                Ok(())
-            }
-            other => Err(format!("unexpected unregister reply: {other:?}")),
-        }
+        self.send_expect_status("UnregisterBox", &buf)?;
+        Ok(())
     }
 
     pub fn update_hid_allowlist(
@@ -237,21 +219,8 @@ impl DriverPort {
             off += entry.len();
         }
 
-        let reply = self.send_raw(&buf, 128)?;
-        match decode_message(&reply)
-            .map_err(|e| format!("decode HID allowlist reply failed: {e:?}"))?
-        {
-            DecodedMessage::ReplyStatus { payload, .. } => {
-                if payload.nt_status < 0 {
-                    return Err(format!(
-                        "UpdateHidAllowlist returned NTSTATUS 0x{:08X}",
-                        payload.nt_status as u32
-                    ));
-                }
-                Ok(())
-            }
-            other => Err(format!("unexpected HID allowlist reply: {other:?}")),
-        }
+        self.send_expect_status("UpdateHidAllowlist", &buf)?;
+        Ok(())
     }
 
     pub fn query_stats(&self, box_id: [u8; 16]) -> Result<ReplyStatsPayload, String> {

@@ -1,25 +1,23 @@
 //! Windows `LocalSystem` service and `\\.\pipe\holt-broker` RPC listener.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::c_void;
+use std::collections::BTreeSet;
 use std::io::{self, Read, Write};
 use std::mem::{size_of, zeroed};
 use std::path::Path;
 use std::ptr::null_mut;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_PIPE_CONNECTED, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
+    CloseHandle, ERROR_PIPE_CONNECTED, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
 };
-use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
-use windows_sys::Win32::Security::{RevertToSelf, SECURITY_ATTRIBUTES};
+use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
     FlushFileBuffers, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
 };
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
-    ImpersonateNamedPipeClient, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES,
-    PIPE_WAIT,
+    PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
 use windows_sys::Win32::System::Services::{
     RegisterServiceCtrlHandlerW, SERVICE_ACCEPT_STOP, SERVICE_CONTROL_STOP, SERVICE_RUNNING,
@@ -28,20 +26,87 @@ use windows_sys::Win32::System::Services::{
     StartServiceCtrlDispatcherW,
 };
 
+use crate::box_registry::{BoxRegistry, kill_box, wait_registered};
 use crate::box_store::{CallerIdentity, HOLT_BOXES_ROOT, read_box_owner_in};
 use crate::driver::{DriverPort, to_wide_nul};
-use crate::launcher::{ActiveBox, launch_sandboxed, resolve_caller_identity};
+use crate::launcher::launch_sandboxed;
 use crate::rpc::{
-    BROKER_PIPE_NAME, BoxStats, BoxSummary, BrokerRequest, BrokerResponse, format_box_id,
-    parse_box_id, read_frame, write_frame,
+    BROKER_PIPE_NAME, BoxStats, BoxSummary, BrokerRequest, BrokerResponse, DIFF_PAGE_BUDGET_BYTES,
+    DiffPageError, diff_page, encode_frame, format_box_id, parse_box_id, read_frame,
 };
+use crate::security::{PipeImpersonationGuard, create_dir_with_sddl, sddl_to_sd};
+use crate::token::resolve_caller_identity_from_pipe;
 
-const SDDL_REVISION_1: u32 = 1;
 const SERVICE_NAME: &str = "HoltSvc";
+const MAX_CONCURRENT_CLIENTS: usize = 64;
+const WORKER_SLOT_WAIT: Duration = Duration::from_secs(2);
+
+struct WorkerLimiter {
+    active: Mutex<usize>,
+    cv: Condvar,
+}
+
+impl WorkerLimiter {
+    fn new() -> Self {
+        Self {
+            active: Mutex::new(0),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn acquire(self: &Arc<Self>) -> Option<WorkerPermit> {
+        let mut count = self.active.lock().ok()?;
+        let deadline = std::time::Instant::now() + WORKER_SLOT_WAIT;
+        while *count >= MAX_CONCURRENT_CLIENTS {
+            let rem = deadline.checked_duration_since(std::time::Instant::now())?;
+            let (next, res) = self.cv.wait_timeout(count, rem).ok()?;
+            count = next;
+            if res.timed_out() && *count >= MAX_CONCURRENT_CLIENTS {
+                return None;
+            }
+        }
+        *count += 1;
+        Some(WorkerPermit(Arc::clone(self)))
+    }
+}
+
+struct WorkerPermit(Arc<WorkerLimiter>);
+
+impl Drop for WorkerPermit {
+    fn drop(&mut self) {
+        if let Ok(mut count) = self.0.active.lock() {
+            *count = count.saturating_sub(1);
+            self.0.cv.notify_one();
+        }
+    }
+}
 
 struct BrokerState {
-    driver: DriverPort,
-    boxes: Mutex<BTreeMap<[u8; 16], ActiveBox>>,
+    driver: Arc<DriverPort>,
+    boxes: Arc<BoxRegistry>,
+    _hid_watcher: Option<crate::hid::HidHotplugWatcher>,
+}
+
+/// Builds the broker state and starts the reaper and HID hot-plug watcher threads.
+fn start_broker(driver: DriverPort) -> Result<Arc<BrokerState>, String> {
+    let driver = Arc::new(driver);
+    let boxes = Arc::new(BoxRegistry::new()?);
+    let hid_watcher =
+        match crate::hid::HidHotplugWatcher::start(Arc::clone(&driver), Arc::clone(&boxes)) {
+            Ok(w) => Some(w),
+            Err(e) => {
+                eprintln!("[holt-svc] HID hot-plug watcher disabled: {e}");
+                None
+            }
+        };
+    let state = Arc::new(BrokerState {
+        driver,
+        boxes,
+        _hid_watcher: hid_watcher,
+    });
+    let reaper_state = Arc::clone(&state);
+    std::thread::spawn(move || reaper_state.boxes.run_reaper(&reaper_state.driver));
+    Ok(state)
 }
 
 struct PipeStream(HANDLE);
@@ -101,11 +166,7 @@ pub fn run_foreground() -> Result<(), String> {
     let driver = DriverPort::connect()?;
     let abi_ver = driver.ping()?;
     eprintln!("[holt-svc] Connected to \\HoltControlPort (ABI v{abi_ver})");
-    let state = Arc::new(BrokerState {
-        driver,
-        boxes: Mutex::new(BTreeMap::new()),
-    });
-    serve_pipe_loop(state)
+    serve_pipe_loop(start_broker(driver)?)
 }
 
 /// Runs `holt-svc` under Windows Service Control Manager (`LocalSystem`).
@@ -152,14 +213,10 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
         *guard = handle as usize;
     }
     report_service_status(SERVICE_START_PENDING);
-    let Ok(driver) = DriverPort::connect() else {
+    let Ok(state) = DriverPort::connect().and_then(start_broker) else {
         report_service_status(SERVICE_STOPPED);
         return;
     };
-    let state = Arc::new(BrokerState {
-        driver,
-        boxes: Mutex::new(BTreeMap::new()),
-    });
     report_service_status(SERVICE_RUNNING);
     let _ = serve_pipe_loop(state);
     report_service_status(SERVICE_STOPPED);
@@ -191,28 +248,13 @@ fn serve_pipe_loop(state: Arc<BrokerState>) -> Result<(), String> {
     let pipe_name = to_wide_nul(BROKER_PIPE_NAME);
     // Allow SYSTEM, Administrators, and Authenticated Users to connect to the broker pipe
     // (sandboxed processes are blocked from opening `holt-broker` in Ring 0 NPFS PreCreate).
-    let sddl = to_wide_nul("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)");
-    let mut sd: *mut c_void = null_mut();
-    // SAFETY: Valid SDDL string; freed on function exit.
-    if unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            sddl.as_ptr(),
-            SDDL_REVISION_1,
-            &mut sd,
-            null_mut(),
-        )
-    } == 0
-    {
-        return Err(format!(
-            "ConvertStringSecurityDescriptorToSecurityDescriptorW failed: {}",
-            unsafe { GetLastError() }
-        ));
-    }
+    let sd = sddl_to_sd("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)", BROKER_PIPE_NAME)?;
+    let limiter = Arc::new(WorkerLimiter::new());
 
     loop {
         let mut sa: SECURITY_ATTRIBUTES = unsafe { zeroed() };
         sa.nLength = size_of::<SECURITY_ATTRIBUTES>() as u32;
-        sa.lpSecurityDescriptor = sd;
+        sa.lpSecurityDescriptor = sd.0;
         sa.bInheritHandle = 0;
 
         // SAFETY: Valid pipe name and security attributes.
@@ -230,7 +272,6 @@ fn serve_pipe_loop(state: Arc<BrokerState>) -> Result<(), String> {
         };
         if pipe == INVALID_HANDLE_VALUE || pipe.is_null() {
             let err = unsafe { GetLastError() };
-            unsafe { LocalFree(sd) };
             return Err(format!("CreateNamedPipeW failed: Win32 error {err}"));
         }
 
@@ -241,33 +282,21 @@ fn serve_pipe_loop(state: Arc<BrokerState>) -> Result<(), String> {
             continue;
         }
 
+        let Some(permit) = limiter.acquire() else {
+            eprintln!("[holt-svc] rejecting pipe client: worker pool saturated");
+            unsafe {
+                DisconnectNamedPipe(pipe);
+                CloseHandle(pipe);
+            }
+            continue;
+        };
+
         let state_clone = Arc::clone(&state);
         let raw_pipe = pipe as usize;
         std::thread::spawn(move || {
+            let _permit = permit;
             handle_client(state_clone, raw_pipe as HANDLE);
         });
-    }
-}
-
-struct PipeImpersonationGuard;
-
-impl PipeImpersonationGuard {
-    fn begin(pipe: HANDLE) -> Result<Self, String> {
-        // SAFETY: Impersonates the connected named-pipe client on the current worker thread.
-        if unsafe { ImpersonateNamedPipeClient(pipe) } == 0 {
-            return Err(format!(
-                "ImpersonateNamedPipeClient failed: Win32 error {}",
-                unsafe { GetLastError() }
-            ));
-        }
-        Ok(Self)
-    }
-}
-
-impl Drop for PipeImpersonationGuard {
-    fn drop(&mut self) {
-        // SAFETY: Restores worker thread token to `LocalSystem`.
-        unsafe { RevertToSelf() };
     }
 }
 
@@ -282,20 +311,35 @@ fn handle_client(state: Arc<BrokerState>, pipe: HANDLE) {
             message: "failed to verify caller PID".to_string(),
         }
     } else {
-        match resolve_caller_identity(caller_pid) {
+        match read_frame::<_, BrokerRequest>(&mut stream) {
             Err(e) => BrokerResponse::Error {
-                message: format!("failed to verify caller identity: {e}"),
+                message: format!("invalid RPC request: {e}"),
             },
-            Ok(caller) => match read_frame::<_, BrokerRequest>(&mut stream) {
-                Ok(req) => dispatch_request(&state, pipe, &caller, req),
+            // Windows NPFS requires at least one read before `ImpersonateNamedPipeClient`.
+            Ok(req) => match resolve_caller_identity_from_pipe(pipe, caller_pid) {
                 Err(e) => BrokerResponse::Error {
-                    message: format!("invalid RPC request: {e}"),
+                    message: format!("failed to verify caller identity: {e}"),
                 },
+                Ok(caller) => dispatch_request(&state, pipe, &caller, req),
             },
         }
     };
 
-    let _ = write_frame(&mut stream, &response);
+    // Encode before writing so a reply that cannot fit in a frame becomes an
+    // error the client can read instead of a dropped connection.
+    let frame = encode_frame(&response).or_else(|message| {
+        encode_frame(&BrokerResponse::Error {
+            message: format!("broker reply could not be sent: {message}"),
+        })
+    });
+    match frame {
+        Ok(bytes) => {
+            if let Err(e) = stream.write_all(&bytes) {
+                eprintln!("[holt-svc] failed sending reply to pid {caller_pid}: {e}");
+            }
+        }
+        Err(e) => eprintln!("[holt-svc] failed encoding reply to pid {caller_pid}: {e}"),
+    }
     // SAFETY: Flushes, disconnects, and closes this pipe instance.
     unsafe {
         FlushFileBuffers(pipe);
@@ -311,11 +355,7 @@ fn authorize_box_request(
 ) -> Result<([u8; 16], String, bool), String> {
     let id = parse_box_id(box_id_hex)?;
     let canonical = format_box_id(&id);
-    let active_owner = state
-        .boxes
-        .lock()
-        .ok()
-        .and_then(|m| m.get(&id).map(|b| b.owner_sid.clone()));
+    let active_owner = state.boxes.lock().get(&id).map(|b| b.owner_sid.clone());
     let is_active = active_owner.is_some();
     let owner = active_owner.or_else(|| read_box_owner_in(Path::new(HOLT_BOXES_ROOT), &canonical));
     caller.authorize_box(&canonical, owner.as_deref())?;
@@ -339,31 +379,41 @@ fn dispatch_request(
             args,
             cwd,
             wait,
-        } => match launch_sandboxed(
-            &state.driver,
-            caller.pid,
-            &profile_toml,
-            &exe_path,
-            &args,
-            cwd.as_deref(),
-            wait,
-        ) {
-            Ok(outcome) => {
-                let box_id_hex = format_box_id(&outcome.box_id);
-                if let Some(active) = outcome.active_box
-                    && let Ok(mut map) = state.boxes.lock()
-                {
-                    map.insert(active.box_id, active);
-                }
-                BrokerResponse::Launched {
+        } => {
+            let active = match launch_sandboxed(
+                &state.driver,
+                &state.boxes,
+                pipe,
+                caller.pid,
+                &profile_toml,
+                &exe_path,
+                &args,
+                cwd.as_deref(),
+            ) {
+                Ok(a) => a,
+                Err(message) => return BrokerResponse::Error { message },
+            };
+            let box_id_hex = format_box_id(&active.box_id);
+            let root_pid = active.root_pid;
+            if !wait {
+                state.boxes.insert_detached(&state.driver, active);
+                return BrokerResponse::Launched {
                     box_id_hex,
-                    root_pid: outcome.root_pid,
-                    exit_code: outcome.exit_code,
-                    stats: outcome.stats,
-                }
+                    root_pid,
+                    exit_code: None,
+                    stats: None,
+                };
             }
-            Err(message) => BrokerResponse::Error { message },
-        },
+            match wait_registered(&state.driver, &state.boxes, active) {
+                Ok(exited) => BrokerResponse::Launched {
+                    box_id_hex,
+                    root_pid,
+                    exit_code: Some(exited.exit_code),
+                    stats: exited.stats,
+                },
+                Err(message) => BrokerResponse::Error { message },
+            }
+        }
         BrokerRequest::Install {
             name,
             source_path,
@@ -378,6 +428,8 @@ fn dispatch_request(
             }
             match crate::installer::win::install_application(
                 &state.driver,
+                &state.boxes,
+                pipe,
                 caller.pid,
                 &name,
                 &source_path,
@@ -418,27 +470,19 @@ fn dispatch_request(
             let boxes = state
                 .boxes
                 .lock()
-                .map(|m| {
-                    m.values()
-                        .filter(|b| {
-                            caller.is_admin || b.owner_sid.eq_ignore_ascii_case(&caller.sid)
-                        })
-                        .map(|b| BoxSummary {
-                            box_id_hex: format_box_id(&b.box_id),
-                            name: b.name.clone(),
-                            root_pid: b.root_pid,
-                        })
-                        .collect()
+                .values()
+                .filter(|b| caller.is_admin || b.owner_sid.eq_ignore_ascii_case(&caller.sid))
+                .map(|b| BoxSummary {
+                    box_id_hex: format_box_id(&b.box_id),
+                    name: b.name.clone(),
+                    root_pid: b.root_pid,
                 })
-                .unwrap_or_default();
+                .collect();
             BrokerResponse::Boxes { boxes }
         }
         BrokerRequest::StoredBoxes => {
-            let active_ids: BTreeSet<String> = state
-                .boxes
-                .lock()
-                .map(|m| m.keys().map(format_box_id).collect())
-                .unwrap_or_default();
+            let active_ids: BTreeSet<String> =
+                state.boxes.lock().keys().map(format_box_id).collect();
             match crate::box_store::list_stored_boxes_in(
                 Path::new(HOLT_BOXES_ROOT),
                 &active_ids,
@@ -448,19 +492,36 @@ fn dispatch_request(
                 Err(message) => BrokerResponse::Error { message },
             }
         }
-        BrokerRequest::Diff { box_id_hex } => {
-            match authorize_box_request(state, caller, &box_id_hex) {
-                Ok((_, canonical, is_active)) => {
-                    match crate::box_store::diff_box(&canonical, is_active) {
-                        Ok((canonical, fs_entries, reg_entries)) => BrokerResponse::Diff {
-                            box_id_hex: canonical,
-                            fs_entries,
-                            reg_entries,
-                        },
-                        Err(message) => BrokerResponse::Error { message },
-                    }
-                }
-                Err(message) => BrokerResponse::Error { message },
+        BrokerRequest::Diff {
+            box_id_hex,
+            offset,
+            snapshot,
+        } => {
+            let (id, canonical, _) = match authorize_box_request(state, caller, &box_id_hex) {
+                Ok(v) => v,
+                Err(message) => return BrokerResponse::Error { message },
+            };
+            let active_hive = match state.boxes.duplicate_hive_root(&id) {
+                Ok(h) => h,
+                Err(message) => return BrokerResponse::Error { message },
+            };
+            let (canonical, fs, reg) = match crate::box_store::diff_box(&canonical, active_hive) {
+                Ok(v) => v,
+                Err(message) => return BrokerResponse::Error { message },
+            };
+            match diff_page(fs, reg, offset, snapshot, DIFF_PAGE_BUDGET_BYTES) {
+                Ok(page) => BrokerResponse::Diff {
+                    box_id_hex: canonical,
+                    fs_entries: page.fs_entries,
+                    reg_entries: page.reg_entries,
+                    total_entries: page.total_entries,
+                    next_offset: page.next_offset,
+                    snapshot: page.snapshot,
+                },
+                Err(DiffPageError::Changed) => BrokerResponse::DiffChanged {
+                    box_id_hex: canonical,
+                },
+                Err(DiffPageError::Invalid(message)) => BrokerResponse::Error { message },
             }
         }
         BrokerRequest::Wipe { box_id_hex } => {
@@ -480,12 +541,10 @@ fn dispatch_request(
         }
         BrokerRequest::Kill { box_id_hex } => {
             match authorize_box_request(state, caller, &box_id_hex) {
-                Ok((id, _, _)) => {
-                    let removed = state.boxes.lock().ok().and_then(|mut m| m.remove(&id));
-                    drop(removed);
-                    let _ = state.driver.unregister_box(id);
-                    BrokerResponse::Ok
-                }
+                Ok((id, _, _)) => match kill_box(&state.driver, &state.boxes, id) {
+                    Ok(()) => BrokerResponse::Ok,
+                    Err(message) => BrokerResponse::Error { message },
+                },
                 Err(message) => BrokerResponse::Error { message },
             }
         }
@@ -493,85 +552,12 @@ fn dispatch_request(
             box_id_hex,
             host_src_path,
             dest_name,
-        } => {
-            let (_, canonical, _) = match authorize_box_request(state, caller, &box_id_hex) {
-                Ok(v) => v,
-                Err(message) => return BrokerResponse::Error { message },
-            };
-            let raw_name = match dest_name {
-                Some(n) => n,
-                None => match Path::new(&host_src_path)
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                {
-                    Some(n) => n.to_string(),
-                    None => {
-                        return BrokerResponse::Error {
-                            message: "host source path has no valid UTF-8 filename".to_string(),
-                        };
-                    }
-                },
-            };
-            // Open host source file while impersonating the caller so `LocalSystem`
-            // cannot be abused to read files the caller lacks permission to access.
-            let opened = {
-                let _imp = match PipeImpersonationGuard::begin(pipe) {
-                    Ok(g) => g,
-                    Err(message) => return BrokerResponse::Error { message },
-                };
-                std::fs::File::open(&host_src_path)
-                    .map_err(|e| format!("failed opening host file '{host_src_path}': {e}"))
-            };
-            let src_file = match opened {
-                Ok(f) => f,
-                Err(message) => return BrokerResponse::Error { message },
-            };
-            match crate::portal::import_from_opened_file(&canonical, src_file, &raw_name) {
-                Ok((path, bytes)) => BrokerResponse::PortalTransferred { path, bytes },
-                Err(message) => BrokerResponse::Error { message },
-            }
-        }
+        } => handle_portal_import(state, pipe, caller, &box_id_hex, &host_src_path, dest_name),
         BrokerRequest::PortalExportFile {
             box_id_hex,
             src_name,
             host_dst_path,
-        } => {
-            let (_, canonical, _) = match authorize_box_request(state, caller, &box_id_hex) {
-                Ok(v) => v,
-                Err(message) => return BrokerResponse::Error { message },
-            };
-            // Create host destination file while impersonating the caller so `LocalSystem`
-            // cannot be abused to overwrite files outside the caller's permissions.
-            let created = {
-                let _imp = match PipeImpersonationGuard::begin(pipe) {
-                    Ok(g) => g,
-                    Err(message) => return BrokerResponse::Error { message },
-                };
-                if let Some(parent) = Path::new(&host_dst_path).parent()
-                    && !parent.as_os_str().is_empty()
-                    && let Err(e) = std::fs::create_dir_all(parent)
-                {
-                    Err(format!(
-                        "failed creating destination dir '{}': {e}",
-                        parent.display()
-                    ))
-                } else {
-                    std::fs::File::create(&host_dst_path)
-                        .map_err(|e| format!("failed creating host file '{host_dst_path}': {e}"))
-                }
-            };
-            let dst_file = match created {
-                Ok(f) => f,
-                Err(message) => return BrokerResponse::Error { message },
-            };
-            match crate::portal::export_to_opened_file(&canonical, &src_name, dst_file) {
-                Ok(bytes) => BrokerResponse::PortalTransferred {
-                    path: host_dst_path,
-                    bytes,
-                },
-                Err(message) => BrokerResponse::Error { message },
-            }
-        }
+        } => handle_portal_export(state, pipe, caller, &box_id_hex, &src_name, host_dst_path),
         BrokerRequest::PortalPasteText { box_id_hex, text } => {
             match authorize_box_request(state, caller, &box_id_hex) {
                 Ok((_, canonical, _)) => match crate::portal::paste_clipboard(&canonical, &text) {
@@ -610,10 +596,9 @@ fn dispatch_request(
                 };
             }
             let ro_root_sddl = "D:(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)(A;OICI;GRGX;;;WD)";
-            if let Err(message) = crate::launcher::create_dir_with_sddl(
-                crate::installer::HOLT_PROFILES_ROOT,
-                ro_root_sddl,
-            ) {
+            if let Err(message) =
+                create_dir_with_sddl(crate::installer::HOLT_PROFILES_ROOT, ro_root_sddl)
+            {
                 return BrokerResponse::Error { message };
             }
             let path = format!(r"{}\{safe_name}.toml", crate::installer::HOLT_PROFILES_ROOT);
@@ -624,5 +609,86 @@ fn dispatch_request(
                 },
             }
         }
+    }
+}
+
+fn handle_portal_import(
+    state: &BrokerState,
+    pipe: HANDLE,
+    caller: &CallerIdentity,
+    box_id_hex: &str,
+    host_src_path: &str,
+    dest_name: Option<String>,
+) -> BrokerResponse {
+    let (_, canonical, _) = match authorize_box_request(state, caller, box_id_hex) {
+        Ok(v) => v,
+        Err(message) => return BrokerResponse::Error { message },
+    };
+    let raw_name = match dest_name {
+        Some(n) => n,
+        None => match Path::new(host_src_path)
+            .file_name()
+            .and_then(|s| s.to_str())
+        {
+            Some(n) => n.to_string(),
+            None => {
+                return BrokerResponse::Error {
+                    message: "host source path has no valid UTF-8 filename".to_string(),
+                };
+            }
+        },
+    };
+    // Open host source file while impersonating the caller so `LocalSystem`
+    // cannot be abused to read files the caller lacks permission to access.
+    let opened = {
+        let _imp = match PipeImpersonationGuard::begin(pipe) {
+            Ok(g) => g,
+            Err(message) => return BrokerResponse::Error { message },
+        };
+        std::fs::File::open(host_src_path)
+            .map_err(|e| format!("failed opening host file '{host_src_path}': {e}"))
+    };
+    let src_file = match opened {
+        Ok(f) => f,
+        Err(message) => return BrokerResponse::Error { message },
+    };
+    match crate::portal::import_from_opened_file(&canonical, src_file, &raw_name) {
+        Ok((path, bytes)) => BrokerResponse::PortalTransferred { path, bytes },
+        Err(message) => BrokerResponse::Error { message },
+    }
+}
+
+fn handle_portal_export(
+    state: &BrokerState,
+    pipe: HANDLE,
+    caller: &CallerIdentity,
+    box_id_hex: &str,
+    src_name: &str,
+    host_dst_path: String,
+) -> BrokerResponse {
+    let (_, canonical, _) = match authorize_box_request(state, caller, box_id_hex) {
+        Ok(v) => v,
+        Err(message) => return BrokerResponse::Error { message },
+    };
+    let src =
+        match crate::portal::open_export_source(Path::new(HOLT_BOXES_ROOT), &canonical, src_name) {
+            Ok(f) => f,
+            Err(message) => return BrokerResponse::Error { message },
+        };
+    // Write the host destination while impersonating the caller so `LocalSystem`
+    // cannot be abused to overwrite files outside the caller's permissions.
+    let written = {
+        let _imp = match PipeImpersonationGuard::begin(pipe) {
+            Ok(g) => g,
+            Err(message) => return BrokerResponse::Error { message },
+        };
+        crate::portal::write_export(src, Path::new(&host_dst_path))
+    };
+    match written {
+        Ok(bytes) => BrokerResponse::PortalTransferred {
+            path: host_dst_path,
+            bytes,
+        },
+        Err(message) => BrokerResponse::Error { message },
     }
 }

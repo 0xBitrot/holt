@@ -10,6 +10,8 @@ pub mod portal;
 pub mod rpc;
 
 #[cfg(windows)]
+pub mod box_registry;
+#[cfg(windows)]
 pub mod desktop;
 #[cfg(windows)]
 pub mod driver;
@@ -20,4 +22,8 @@ pub mod launcher;
 #[cfg(windows)]
 pub mod reg_hive;
 #[cfg(windows)]
+pub mod security;
+#[cfg(windows)]
 pub mod service;
+#[cfg(windows)]
+pub mod token;
