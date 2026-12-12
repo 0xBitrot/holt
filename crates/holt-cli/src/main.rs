@@ -40,6 +40,10 @@ fn main() {
     };
 
     let req = match cmd {
+        "--version" | "-V" => {
+            println!("holt {}", env!("CARGO_PKG_VERSION"));
+            return;
+        }
         "ping" => BrokerRequest::Ping,
         "ps" => BrokerRequest::List,
         "boxes" => BrokerRequest::StoredBoxes,
@@ -53,6 +57,8 @@ fn main() {
             let Some(id) = args.get(1) else { usage() };
             BrokerRequest::Diff {
                 box_id_hex: id.clone(),
+                offset: 0,
+                snapshot: None,
             }
         }
         "wipe" => {
@@ -73,7 +79,11 @@ fn main() {
         _ => usage(),
     };
 
-    match send_rpc(&req) {
+    let reply = match &req {
+        BrokerRequest::Diff { box_id_hex, .. } => fetch_full_diff(box_id_hex),
+        _ => send_rpc(&req),
+    };
+    match reply {
         Ok(BrokerResponse::Pong { abi_version }) => {
             println!("holt.sys online (ABI v{abi_version})");
         }
@@ -137,10 +147,16 @@ fn main() {
             } else {
                 for b in boxes {
                     let state = if b.active { "active" } else { "stopped" };
-                    println!(
-                        "{}  state={}  fs_files={}  fs_bytes={}  reg_hive={}",
-                        b.box_id_hex, state, b.fs_file_count, b.fs_total_bytes, b.has_reg_hive
-                    );
+                    match &b.fs_scan_error {
+                        None => println!(
+                            "{}  state={}  fs_files={}  fs_bytes={}  reg_hive={}",
+                            b.box_id_hex, state, b.fs_file_count, b.fs_total_bytes, b.has_reg_hive
+                        ),
+                        Some(e) => println!(
+                            "{}  state={}  fs_scan_error={}  reg_hive={}",
+                            b.box_id_hex, state, e, b.has_reg_hive
+                        ),
+                    }
                 }
             }
         }
@@ -148,6 +164,7 @@ fn main() {
             box_id_hex,
             fs_entries,
             reg_entries,
+            ..
         }) => {
             println!(
                 "diff box={} fs_files={} reg_keys={}",
@@ -178,6 +195,10 @@ fn main() {
         Ok(BrokerResponse::PortalTransferred { path, bytes }) => {
             println!("transferred={bytes} path={path}");
         }
+        Ok(BrokerResponse::DiffChanged { box_id_hex }) => {
+            eprintln!("error: box {box_id_hex} changed while its diff was being read; try again");
+            process::exit(1);
+        }
         Ok(BrokerResponse::Ok) => println!("ok"),
         Ok(BrokerResponse::Error { message }) => {
             eprintln!("error: {message}");
@@ -186,6 +207,75 @@ fn main() {
         Err(e) => {
             eprintln!("error: {e}");
             process::exit(1);
+        }
+    }
+}
+
+/// Times a diff read restarts because the box changed between pages.
+const DIFF_READ_ATTEMPTS: u32 = 5;
+
+/// Requests every page of a box diff and merges them into one reply. Pages
+/// are only merged when they come from the same snapshot; if the box changes
+/// mid-read, the read starts over.
+fn fetch_full_diff(box_id_hex: &str) -> Result<BrokerResponse, String> {
+    for _ in 0..DIFF_READ_ATTEMPTS {
+        if let Some(reply) = fetch_diff_snapshot(box_id_hex)? {
+            return Ok(reply);
+        }
+    }
+    Err(format!(
+        "box diff kept changing while it was read ({DIFF_READ_ATTEMPTS} attempts); try again once the box is idle"
+    ))
+}
+
+/// Returns `None` when the broker reports the diff changed mid-read.
+fn fetch_diff_snapshot(box_id_hex: &str) -> Result<Option<BrokerResponse>, String> {
+    let mut fs_all = Vec::new();
+    let mut reg_all = Vec::new();
+    let mut offset = 0u64;
+    let mut expected = None;
+    loop {
+        let reply = send_rpc(&BrokerRequest::Diff {
+            box_id_hex: box_id_hex.to_string(),
+            offset,
+            snapshot: expected,
+        })?;
+        let (canonical, fs_entries, reg_entries, total_entries, next_offset, snapshot) = match reply
+        {
+            BrokerResponse::Diff {
+                box_id_hex,
+                fs_entries,
+                reg_entries,
+                total_entries,
+                next_offset,
+                snapshot,
+            } => (
+                box_id_hex,
+                fs_entries,
+                reg_entries,
+                total_entries,
+                next_offset,
+                snapshot,
+            ),
+            BrokerResponse::DiffChanged { .. } => return Ok(None),
+            other => return Ok(Some(other)),
+        };
+        expected = Some(snapshot);
+        fs_all.extend(fs_entries);
+        reg_all.extend(reg_entries);
+        match next_offset {
+            Some(next) if next > offset => offset = next,
+            Some(next) => return Err(format!("broker diff paging stalled at offset {next}")),
+            None => {
+                return Ok(Some(BrokerResponse::Diff {
+                    box_id_hex: canonical,
+                    fs_entries: fs_all,
+                    reg_entries: reg_all,
+                    total_entries,
+                    next_offset: None,
+                    snapshot,
+                }));
+            }
         }
     }
 }
