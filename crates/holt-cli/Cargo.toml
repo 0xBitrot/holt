@@ -12,4 +12,5 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
+holt-policy.workspace = true
 holt-svc = { path = "../holt-svc" }

@@ -224,6 +224,7 @@ impl BoxRegistry {
         }
         let removed = { self.lock().remove(&box_id) };
         drop(removed);
+        reclaim_box_temp(box_id);
         Ok(Release::Released)
     }
 
@@ -320,6 +321,18 @@ pub fn kill_box(driver: &DriverPort, boxes: &BoxRegistry, box_id: [u8; 16]) -> R
         ));
     }
     driver.unregister_box(box_id)
+}
+
+/// Deletes the released box's scratch `%TEMP%` on a background thread, so a
+/// large temp tree never delays the reaper or a caller waiting on the box.
+fn reclaim_box_temp(box_id: [u8; 16]) {
+    let hex = crate::rpc::format_box_id(&box_id);
+    std::thread::spawn(move || {
+        let root = std::path::Path::new(crate::box_store::HOLT_BOXES_ROOT);
+        if let Err(e) = crate::box_store::remove_box_temp_in(root, &hex) {
+            eprintln!("[holt-svc] {e}");
+        }
+    });
 }
 
 fn terminate_job_and_wait(job: HANDLE) -> Result<(), String> {

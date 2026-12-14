@@ -488,3 +488,63 @@ fn failing_install_rollback_cannot_undo_a_concurrent_install() {
         let _ = fs::remove_dir_all(&root);
     }
 }
+
+#[test]
+fn detects_primary_game_exe_and_renders_default_exe() {
+    let root = temp_dir("detect-exe");
+    fs::create_dir_all(root.join("_Redist")).unwrap();
+    fs::create_dir_all(root.join("Binaries").join("Win64")).unwrap();
+    fs::write(root.join("unins000.exe"), vec![0u8; 4096]).unwrap();
+    fs::write(root.join("UnityCrashHandler64.exe"), vec![0u8; 4096]).unwrap();
+    fs::write(
+        root.join("_Redist").join("vcredist_x64.exe"),
+        vec![0u8; 8192],
+    )
+    .unwrap();
+    fs::write(
+        root.join("Binaries")
+            .join("Win64")
+            .join("CyberGame-Win64-Shipping.exe"),
+        vec![0u8; 3 * 1024 * 1024],
+    )
+    .unwrap();
+    fs::write(root.join("Launcher.exe"), vec![0u8; 64 * 1024]).unwrap();
+
+    let primary = detect_primary_exe(&root, "cybergame").unwrap();
+    assert!(
+        primary
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .eq_ignore_ascii_case("CyberGame-Win64-Shipping.exe"),
+        "unexpected primary: {}",
+        primary.display()
+    );
+
+    let cands = scan_candidate_exes(&root, "cybergame");
+    assert_eq!(cands.len(), 2);
+
+    // A tiny stub whose one-letter name happens to occur in the hint must not
+    // outrank the real binary.
+    fs::write(root.join("e.exe"), vec![0u8; 512]).unwrap();
+    let primary = detect_primary_exe(&root, "cybergame").unwrap();
+    assert!(
+        primary.ends_with("CyberGame-Win64-Shipping.exe"),
+        "unexpected primary: {}",
+        primary.display()
+    );
+
+    let rendered = render_installed_profile_with_exe(
+        "cybergame",
+        r"C:\HoltApps\cybergame",
+        r"C:\HoltSaves\cybergame",
+        Some(r"C:\HoltApps\cybergame\Binaries\Win64\CyberGame-Win64-Shipping.exe"),
+    );
+    let parsed = holt_policy::Profile::from_toml(&rendered).unwrap();
+    assert_eq!(
+        parsed.default_exe.as_deref(),
+        Some(r"C:\HoltApps\cybergame\Binaries\Win64\CyberGame-Win64-Shipping.exe")
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}

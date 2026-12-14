@@ -29,6 +29,11 @@ unsafe extern "system" {
     fn WTSQueryUserToken(session_id: u32, ph_token: *mut HANDLE) -> i32;
 }
 
+#[link(name = "userenv")]
+unsafe extern "system" {
+    fn GetUserProfileDirectoryW(token: HANDLE, profile_dir: *mut u16, size: *mut u32) -> i32;
+}
+
 use crate::box_store::CallerIdentity;
 use crate::driver::to_wide_nul;
 use crate::security::{HandleGuard, LocalMemGuard, PipeImpersonationGuard};
@@ -132,6 +137,25 @@ pub(crate) fn open_caller_token_from_pipe(
     let owner_sid = lookup_token_sid_string(raw_token)?;
     std::mem::forget(tok_guard);
     Ok((raw_token, username, owner_sid))
+}
+
+/// Returns the profile folder Windows recorded for the token's user, such as
+/// `C:\Users\alice.CORP`. The folder name is chosen when the profile is first
+/// created and often differs from the account name, so it must be looked up
+/// rather than derived. `None` when the user has no drive-rooted profile.
+pub(crate) fn lookup_token_profile_dir(token: HANDLE) -> Option<String> {
+    let mut buf = [0u16; 512];
+    let mut len = buf.len() as u32;
+    // SAFETY: `token` carries `TOKEN_QUERY`; `buf` holds `len` UTF-16 units.
+    if unsafe { GetUserProfileDirectoryW(token, buf.as_mut_ptr(), &mut len) } == 0 {
+        return None;
+    }
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let dir = String::from_utf16(&buf[..end]).ok()?;
+    let bytes = dir.as_bytes();
+    let drive_rooted =
+        bytes.len() > 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\';
+    drive_rooted.then_some(dir)
 }
 
 fn open_pipe_client_token(pipe: HANDLE, access: u32) -> Result<HANDLE, String> {

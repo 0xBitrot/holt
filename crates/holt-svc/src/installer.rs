@@ -504,12 +504,141 @@ pub fn installer_succeeded(exit_code: u32) -> bool {
 
 /// Renders a default offline Ring 0 runtime profile for an installed application.
 pub fn render_installed_profile(name: &str, install_dir: &str, save_dir: &str) -> String {
+    render_installed_profile_with_exe(name, install_dir, save_dir, None)
+}
+
+/// Renders a default offline Ring 0 runtime profile, optionally recording the
+/// primary launch executable (`default_exe`).
+pub fn render_installed_profile_with_exe(
+    name: &str,
+    install_dir: &str,
+    save_dir: &str,
+    default_exe: Option<&str>,
+) -> String {
+    let exe_line = default_exe
+        .map(|exe| format!("default_exe = \"{}\"\n", escape_toml(exe)))
+        .unwrap_or_default();
     format!(
-        "name = \"{}\"\ntier = \"native\"\nnetwork = \"offline\"\nread_only_app_dir = true\napp_dir = \"{}\"\nsave_paths = [\"{}\"]\n\n[hid]\nallow_gamepads = true\n",
+        "name = \"{}\"\ntier = \"native\"\nnetwork = \"offline\"\nread_only_app_dir = true\napp_dir = \"{}\"\n{exe_line}save_paths = [\"{}\"]\n\n[hid]\nallow_gamepads = true\n",
         escape_toml(name),
         escape_toml(install_dir),
         escape_toml(save_dir),
     )
+}
+
+/// Scans `root` (up to depth 4) for candidate application executables,
+/// filtering out common uninstallers, crash handlers, and redistributables,
+/// ranked with the most likely primary binary first.
+pub fn scan_candidate_exes(root: &Path, app_name_hint: &str) -> Vec<PathBuf> {
+    let mut candidates: Vec<(i64, PathBuf)> = Vec::new();
+    let hint_lower = app_name_hint
+        .to_ascii_lowercase()
+        .replace(['-', '_', ' '], "");
+    collect_exe_candidates(root, 0, &hint_lower, &mut candidates);
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    candidates.into_iter().map(|(_, p)| p).collect()
+}
+
+/// Picks the best primary executable inside an installed app directory, if any.
+pub fn detect_primary_exe(root: &Path, app_name_hint: &str) -> Option<PathBuf> {
+    scan_candidate_exes(root, app_name_hint).into_iter().next()
+}
+
+fn collect_exe_candidates(
+    dir: &Path,
+    depth: usize,
+    hint_lower: &str,
+    out: &mut Vec<(i64, PathBuf)>,
+) {
+    if depth > 4 {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if meta.is_dir() {
+            if name.starts_with('.') {
+                continue;
+            }
+            let lower_dir = name.to_ascii_lowercase();
+            if matches!(
+                lower_dir.as_str(),
+                "_redist" | "_commonredist" | "redist" | "directx" | "vcredist" | "md5"
+            ) {
+                continue;
+            }
+            collect_exe_candidates(&path, depth + 1, hint_lower, out);
+            continue;
+        }
+        if !meta.is_file() {
+            continue;
+        }
+        let lower = name.to_ascii_lowercase();
+        if !lower.ends_with(".exe") {
+            continue;
+        }
+        if is_noise_exe_name(&lower) {
+            continue;
+        }
+        let stem = lower.trim_end_matches(".exe").replace(['-', '_', ' '], "");
+        let mut score: i64 = 100 - (depth as i64 * 18);
+        // A one- or two-letter stem ("a.exe") is a substring of almost any
+        // hint, so only stems long enough to be a real name may match that way.
+        if !hint_lower.is_empty()
+            && (stem.contains(hint_lower) || (stem.len() >= 3 && hint_lower.contains(&stem)))
+        {
+            score += 80;
+        }
+        if lower.ends_with("-win64-shipping.exe") {
+            score += 40;
+        }
+        // Larger binaries are usually the actual game/app rather than tiny stubs.
+        let size_mb = (meta.len() / (1024 * 1024)).min(50) as i64;
+        score += size_mb;
+        out.push((score, path));
+    }
+}
+
+fn is_noise_exe_name(lower: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "unins",
+        "uninstall",
+        "vcredist",
+        "vc_redist",
+        "dxsetup",
+        "ueprereq",
+        "ue4prereq",
+        "unitycrashhandler",
+        "crashhandler",
+        "crashreport",
+        "quicksfv",
+        "redist",
+        "dotnetfx",
+        "ndp4",
+        "physx",
+        "openal",
+    ];
+    if PREFIXES.iter().any(|p| lower.starts_with(p)) {
+        return true;
+    }
+    const CONTAINS: &[&str] = &[
+        "crashreporter",
+        "crashpad",
+        "uninstall",
+        "prereqsetup",
+        "cleanup",
+        "updater",
+    ];
+    CONTAINS.iter().any(|c| lower.contains(c))
 }
 
 /// Lists all TOML profiles stored under `profiles_root`.

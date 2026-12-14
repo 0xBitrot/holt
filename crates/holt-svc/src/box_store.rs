@@ -12,6 +12,11 @@ use crate::rpc::{DiffFsEntry, DiffRegEntry, StoredBoxSummary, parse_box_id};
 
 pub const HOLT_BOXES_ROOT: &str = r"C:\HoltBoxes";
 pub const OWNER_SID_FILE: &str = "owner.sid";
+/// Broker-written file holding the profile name a box was launched with.
+pub const BOX_NAME_FILE: &str = "box.name";
+/// Per-box scratch directory mounted as the sandbox's `%TEMP%`.
+pub const BOX_TEMP_DIR: &str = "Temp";
+const MAX_BOX_NAME_CHARS: usize = 128;
 
 /// Verified identity of a `\\.\pipe\holt-broker` RPC client.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,6 +52,37 @@ pub fn read_box_owner_in(boxes_root: &Path, box_id_hex: &str) -> Option<String> 
         None
     } else {
         Some(trimmed.to_string())
+    }
+}
+
+/// Reads the profile name recorded in `<boxes_root>/<box_id>/box.name`, if any.
+pub fn read_box_name_in(boxes_root: &Path, box_id_hex: &str) -> Option<String> {
+    let parsed = parse_box_id(box_id_hex).ok()?;
+    let canonical = crate::rpc::format_box_id(&parsed);
+    let raw = fs::read_to_string(boxes_root.join(canonical).join(BOX_NAME_FILE)).ok()?;
+    let name: String = raw
+        .lines()
+        .next()?
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_BOX_NAME_CHARS)
+        .collect();
+    (!name.is_empty()).then_some(name)
+}
+
+/// Deletes a stopped box's scratch `%TEMP%` directory. Temp files are not
+/// part of a box's diff and nothing reads them once its processes are gone,
+/// so keeping them would only leak disk space until the box is wiped.
+pub fn remove_box_temp_in(boxes_root: &Path, box_id_hex: &str) -> Result<(), String> {
+    let parsed = parse_box_id(box_id_hex)?;
+    let temp = boxes_root
+        .join(crate::rpc::format_box_id(&parsed))
+        .join(BOX_TEMP_DIR);
+    match fs::remove_dir_all(&temp) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("failed removing {}: {e}", temp.display())),
     }
 }
 
@@ -86,6 +122,7 @@ pub fn list_stored_boxes_in(
 
         out.push(StoredBoxSummary {
             active: active_ids.contains(&name),
+            name: read_box_name_in(boxes_root, &name),
             box_id_hex: name,
             fs_file_count,
             fs_total_bytes,
@@ -326,6 +363,81 @@ mod tests {
         let p = std::env::temp_dir().join(format!("holt-box-store-{tag}-{ns}"));
         fs::create_dir_all(&p).unwrap();
         p
+    }
+
+    #[test]
+    fn stored_boxes_carry_their_recorded_name() {
+        let root = temp_dir("name");
+        let named = "0123456789abcdef0123456789abcdef";
+        let unnamed = "fedcba9876543210fedcba9876543210";
+        for id in [named, unnamed] {
+            fs::create_dir_all(root.join(id).join("FS")).unwrap();
+        }
+        // Only the first line counts; control characters and overlong names
+        // cannot reach a client's terminal or UI.
+        fs::write(
+            root.join(named).join(BOX_NAME_FILE),
+            "  elden-\u{7}ring \r\nsecond line\n",
+        )
+        .unwrap();
+
+        let admin = CallerIdentity {
+            pid: 1,
+            sid: "S-1-5-18".to_string(),
+            is_admin: true,
+        };
+        let listed = list_stored_boxes_in(&root, &BTreeSet::new(), &admin).unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].box_id_hex, named);
+        assert_eq!(listed[0].name.as_deref(), Some("elden-ring"));
+        assert_eq!(listed[1].name, None);
+
+        fs::write(root.join(unnamed).join(BOX_NAME_FILE), "x".repeat(4096)).unwrap();
+        assert_eq!(
+            read_box_name_in(&root, unnamed).unwrap().len(),
+            MAX_BOX_NAME_CHARS
+        );
+        fs::write(root.join(unnamed).join(BOX_NAME_FILE), " \n").unwrap();
+        assert_eq!(read_box_name_in(&root, unnamed), None);
+        assert_eq!(read_box_name_in(&root, "not-a-box-id"), None);
+
+        // Replies from a broker that predates the field still parse.
+        let old: StoredBoxSummary = serde_json::from_str(
+            r#"{"box_id_hex":"ab","active":false,"fs_file_count":0,"fs_total_bytes":0,"has_reg_hive":false}"#,
+        )
+        .unwrap();
+        assert_eq!(old.name, None);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn releasing_a_box_reclaims_only_its_temp_dir() {
+        let root = temp_dir("temp");
+        let id = "0123456789abcdef0123456789abcdef";
+        let other = "fedcba9876543210fedcba9876543210";
+        let box_dir = root.join(id);
+        let delta = box_dir.join("FS").join("C").join("save.dat");
+        let scratch = box_dir
+            .join(BOX_TEMP_DIR)
+            .join("is-ABC.tmp")
+            .join("setup.dll");
+        let other_scratch = root.join(other).join(BOX_TEMP_DIR).join("keep.tmp");
+        for f in [&delta, &scratch, &other_scratch] {
+            fs::create_dir_all(f.parent().unwrap()).unwrap();
+            fs::write(f, b"data").unwrap();
+        }
+
+        remove_box_temp_in(&root, id).unwrap();
+        assert!(!box_dir.join(BOX_TEMP_DIR).exists());
+        assert!(delta.is_file(), "the box's delta must survive");
+        assert!(other_scratch.is_file(), "another box's temp must survive");
+
+        // Already gone, or a box that never had one, is not an error.
+        remove_box_temp_in(&root, id).unwrap();
+        assert!(remove_box_temp_in(&root, r"..\..\Windows").is_err());
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

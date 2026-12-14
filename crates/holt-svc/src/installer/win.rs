@@ -12,9 +12,10 @@ use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
 use super::{
     HOLT_APPS_ROOT, HOLT_PROFILES_ROOT, HOLT_SAVES_ROOT, InstallManifest, InstallerKind,
-    StagedAttempt, classify_installer_source, count_files, escape_toml, extract_zip_safely,
-    install_in_place_with_rollback, installer_succeeded, remove_previous_install,
-    render_installed_profile, try_install_staged, validate_app_name, write_install_manifest,
+    StagedAttempt, classify_installer_source, count_files, detect_primary_exe, escape_toml,
+    extract_zip_safely, install_in_place_with_rollback, installer_succeeded,
+    remove_previous_install, render_installed_profile_with_exe, try_install_staged,
+    validate_app_name, write_install_manifest,
 };
 use crate::box_registry::{BoxRegistry, wait_registered};
 use crate::driver::DriverPort;
@@ -173,10 +174,19 @@ fn run_sandboxed_installer(
         "sandbox"
     };
 
+    // The installer may need the files beside it (`setup-1.bin`, `Data\`), so
+    // its folder is mounted read-only unless that would expose a broad host
+    // directory such as Downloads; then only the installer file is mounted.
+    let mount_source = if holt_policy::is_broad_host_dir(src_dir) {
+        paths.src.to_string_lossy().into_owned()
+    } else {
+        src_dir.to_string()
+    };
+
     let install_profile = format!(
-        "name = \"install-{}\"\ntier = \"native\"\nnetwork = \"offline\"\nread_only_app_dir = true\napp_dir = \"{}\"\nsave_paths = [\"{}\"]\n\n[hid]\nallow_gamepads = false\n",
+        "name = \"install-{}\"\ntier = \"native\"\nnetwork = \"offline\"\nread_only_app_dir = true\napp_dir = \"{}\"\nsave_paths = [\"{}\"]\n\n[hid]\nallow_gamepads = false\n\n[mitigations]\nallow_low_label_image_loads = true\n",
         escape_toml(paths.app_name),
-        escape_toml(src_dir),
+        escape_toml(&mount_source),
         escape_toml(paths.install_dir),
     );
 
@@ -255,7 +265,14 @@ fn finalize_install_outcome(
     exit_code: u32,
     installed: super::StagedInstall,
 ) -> Result<InstallOutcome, String> {
-    let profile_toml = render_installed_profile(paths.app_name, paths.install_dir, paths.save_dir);
+    let detected_exe = detect_primary_exe(Path::new(paths.install_dir), paths.app_name)
+        .map(|p| p.to_string_lossy().into_owned());
+    let profile_toml = render_installed_profile_with_exe(
+        paths.app_name,
+        paths.install_dir,
+        paths.save_dir,
+        detected_exe.as_deref(),
+    );
     fs::write(paths.profile_path, profile_toml).map_err(|e| {
         format!(
             "installed {}, but failed writing {}: {e}",

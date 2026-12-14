@@ -53,6 +53,8 @@ holt install --name legacy --shim C:\Downloads\setup.exe -- /SILENT
 
 # Launch a binary inside a sandbox (no injected DLLs)
 holt run --profile C:\HoltProfiles\demo.toml -- C:\HoltApps\demo\app.exe
+# ...or let the profile's default_exe decide what starts
+holt run --profile C:\HoltProfiles\demo.toml
 
 # Inspect running/stored boxes, kernel counters, and filesystem/registry diffs
 holt ps
@@ -68,7 +70,12 @@ holt portal export <box-id> result.txt C:\Users\You\result.txt
 # Terminate a box or delete a stopped box's delta state
 holt kill <box-id>
 holt wipe <box-id>
+
+# Validate a profile and store it as C:\HoltProfiles\<name>.toml (elevated)
+holt save-profile --name demo C:\Users\You\draft.toml
 ```
+
+Without `--cwd`, a sandboxed process starts in its executable's directory.
 
 `holt_shim.dll` (`holt install --shim`) is opt-in and only loaded during installation so installers that try to register a user-mode Windows service do not fail (kernel and filesystem driver registrations are still rejected). It is never injected during `holt run`.
 
@@ -83,6 +90,7 @@ network = "offline"      # "offline" | "wan-only"
 token = "restricted-low" # "restricted-low" | "appcontainer"
 read_only_app_dir = true
 app_dir = "C:\\HoltApps\\example-app"
+default_exe = "%APP_DIR%\\bin\\app.exe" # started when `holt run` names no executable
 save_paths = ["C:\\HoltSaves\\example-app"]
 
 [hid]
@@ -96,7 +104,10 @@ cpu_rate_percent = 80
 [mitigations]
 disable_win32k_syscalls = false
 disallow_dynamic_code = true
+allow_low_label_image_loads = false # set for apps that load DLLs they unpack at runtime
 ```
+
+Path fields accept `%APP_DIR%`, `%USERPROFILE%`, `%APPDATA%`, `%LOCALAPPDATA%`, `%DOCUMENTS%`, `%SAVEDGAMES%`, `%PROGRAMDATA%`, `%PUBLIC%` and `%WINDIR%`; the per-user ones expand against the calling user's real profile folder. Each box gets a private `%TEMP%` (`C:\HoltBoxes\<id>\Temp`) that is deleted when the box stops, and stored boxes remember the profile name they ran under (`holt boxes`).
 
 ## Broker RPC protocol
 

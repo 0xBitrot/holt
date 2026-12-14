@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use holt_policy::{
     ExpansionContext, MitigationPolicy, MountRule, Profile, ProfileMountMode, ProfileTier,
-    ResourceLimits, TokenModel, compile_profile,
+    ResourceLimits, TokenModel, compile_profile, resolve_default_exe,
 };
 use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, GetLastError, HANDLE, WAIT_OBJECT_0};
 use windows_sys::Win32::Security::SECURITY_CAPABILITIES;
@@ -43,10 +43,11 @@ use crate::driver::{DriverPort, to_wide_nul};
 use crate::security::{HandleGuard, apply_protected_sddl, create_dir_with_sddl};
 use crate::token::{
     AppContainerProfileGuard, create_low_il_restricted_token, duplicate_primary_user_token,
-    open_caller_token_from_pipe, query_token_session_id,
+    lookup_token_profile_dir, open_caller_token_from_pipe, query_token_session_id,
 };
 
 const PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY: usize = 0x0002_0007;
+const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
 const PROCESS_CREATION_MITIGATION_POLICY_STRICT_HANDLE_CHECKS_ALWAYS_ON: u64 = 1u64 << 24;
 const PROCESS_CREATION_MITIGATION_POLICY_WIN32K_SYSTEM_CALL_DISABLE_ALWAYS_ON: u64 = 1u64 << 28;
 const PROCESS_CREATION_MITIGATION_POLICY_PROHIBIT_DYNAMIC_CODE_ALWAYS_ON: u64 = 1u64 << 36;
@@ -57,6 +58,10 @@ static BOX_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Launches `exe_path` inside a newly registered Ring 0 sandbox on behalf of the
 /// connected named-pipe caller with zero user-mode DLL injection.
+///
+/// An empty `exe_path` launches the profile's `default_exe`. Without a `cwd`
+/// the process starts in its executable's directory, as it would from
+/// Explorer; the broker's own working directory (`System32`) is never used.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn launch_sandboxed(
     driver: &DriverPort,
@@ -105,12 +110,30 @@ pub(crate) fn launch_sandboxed_with_shim(
         .token
         .ensure_launchable()
         .map_err(|e| e.to_string())?;
-    crate::anticheat::check_kernel_anticheat(Path::new(exe_path))?;
 
     let (caller_token, username, owner_sid) = open_caller_token_from_pipe(caller_pipe)?;
     let _token_guard = HandleGuard(caller_token);
 
-    let ctx = build_expansion_context(&username)?;
+    let ctx = build_expansion_context(&username, lookup_token_profile_dir(caller_token))?;
+
+    let default_exe;
+    let exe_path = if exe_path.trim().is_empty() {
+        default_exe = resolve_default_exe(
+            profile.default_exe.as_deref(),
+            profile.app_dir.as_deref(),
+            &ctx,
+        )
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| {
+            "no executable was given and the profile does not set default_exe".to_string()
+        })?;
+        default_exe.as_str()
+    } else {
+        exe_path
+    };
+    crate::anticheat::check_kernel_anticheat(Path::new(exe_path))?;
+    let cwd = cwd.or_else(|| win_parent_dir(exe_path));
+
     let box_id = generate_box_id(caller_pid);
     let box_id_hex = crate::rpc::format_box_id(&box_id);
 
@@ -152,7 +175,9 @@ pub(crate) fn launch_sandboxed_with_shim(
     pending.box_dir = Some(format!(r"C:\HoltBoxes\{box_id_hex}"));
     prepare_box_delta_dirs(&box_id_hex, &pending.owner_sid, ac_sid_str.as_deref())?;
 
-    // Mount per-box host portal directories: `Portal\In` (ReadOnly) and `Portal\Out` (DirectRw).
+    // Mount per-box host portal directories (`Portal\In` ReadOnly, `Portal\Out` DirectRw)
+    // and isolated per-box `%TEMP%` scratch directory (`Temp` DirectRw).
+    let box_temp_dir = format!(r"C:\HoltBoxes\{box_id_hex}\Temp");
     profile.mounts.push(MountRule {
         path: format!(r"C:\HoltBoxes\{box_id_hex}\Portal\In"),
         mode: ProfileMountMode::ReadOnly,
@@ -161,9 +186,19 @@ pub(crate) fn launch_sandboxed_with_shim(
         path: format!(r"C:\HoltBoxes\{box_id_hex}\Portal\Out"),
         mode: ProfileMountMode::DirectRw,
     });
+    profile.mounts.push(MountRule {
+        path: box_temp_dir.clone(),
+        mode: ProfileMountMode::DirectRw,
+    });
     let compiled = compile_profile(&profile, &ctx).map_err(|e| e.to_string())?;
     pending.name = compiled.name.clone();
     pending.allow_gamepads = compiled.allow_gamepads;
+    // Recorded so a stopped box can still be listed under its profile's name.
+    write_locked_box_file(
+        &format!(r"C:\HoltBoxes\{box_id_hex}"),
+        crate::box_store::BOX_NAME_FILE,
+        &compiled.name,
+    )?;
 
     // Declared after `pending` so a failed launch drops the hive root handle
     // before `pending` removes the box directory that holds the hive file.
@@ -195,6 +230,12 @@ pub(crate) fn launch_sandboxed_with_shim(
         None => Some(r"WinSta0\Default"),
     };
 
+    let env_block = crate::env_block::build_sandbox_environment(
+        std::env::vars(),
+        &username,
+        &ctx.user_profile,
+        &box_temp_dir,
+    );
     let ac_sid_ptr = pending.appcontainer.as_ref().map(|ac| ac.sid_ptr());
     let pi = spawn_suspended(
         launch_token,
@@ -202,6 +243,7 @@ pub(crate) fn launch_sandboxed_with_shim(
         args,
         cwd,
         desktop_spec,
+        &env_block,
         &compiled.mitigations,
         ac_sid_ptr,
     )?;
@@ -472,12 +514,14 @@ fn apply_job_ui_restrictions(job: HANDLE) -> Result<(), String> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_suspended(
     token: HANDLE,
     exe_path: &str,
     args: &[String],
     cwd: Option<&str>,
     desktop_spec: Option<&str>,
+    env_block: &[u16],
     mitigations: &MitigationPolicy,
     appcontainer_sid: Option<*mut c_void>,
 ) -> Result<PROCESS_INFORMATION, String> {
@@ -495,8 +539,10 @@ fn spawn_suspended(
 
     let mut mitigation_policy: u64 =
         PROCESS_CREATION_MITIGATION_POLICY_STRICT_HANDLE_CHECKS_ALWAYS_ON
-            | PROCESS_CREATION_MITIGATION_POLICY_IMAGE_LOAD_NO_REMOTE_ALWAYS_ON
-            | PROCESS_CREATION_MITIGATION_POLICY_IMAGE_LOAD_NO_LOW_LABEL_ALWAYS_ON;
+            | PROCESS_CREATION_MITIGATION_POLICY_IMAGE_LOAD_NO_REMOTE_ALWAYS_ON;
+    if !mitigations.allow_low_label_image_loads {
+        mitigation_policy |= PROCESS_CREATION_MITIGATION_POLICY_IMAGE_LOAD_NO_LOW_LABEL_ALWAYS_ON;
+    }
     if mitigations.disable_win32k_syscalls {
         mitigation_policy |=
             PROCESS_CREATION_MITIGATION_POLICY_WIN32K_SYSTEM_CALL_DISABLE_ALWAYS_ON;
@@ -571,8 +617,11 @@ fn spawn_suspended(
             null(),
             null(),
             0,
-            CREATE_SUSPENDED | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
-            null(),
+            CREATE_SUSPENDED
+                | CREATE_NO_WINDOW
+                | CREATE_UNICODE_ENVIRONMENT
+                | EXTENDED_STARTUPINFO_PRESENT,
+            env_block.as_ptr().cast(),
             cwd_wide.as_ref().map_or(null(), |v| v.as_ptr()),
             &si.StartupInfo,
             &mut pi,
@@ -608,7 +657,25 @@ fn query_process_creation_time(process: HANDLE) -> Result<u64, String> {
     Ok(((ctime.dwHighDateTime as u64) << 32) | (ctime.dwLowDateTime as u64))
 }
 
-fn build_expansion_context(username: &str) -> Result<ExpansionContext, String> {
+/// Returns the directory holding `exe_path`, or `None` for a bare file name.
+fn win_parent_dir(exe_path: &str) -> Option<&str> {
+    let idx = exe_path.rfind('\\')?;
+    let parent = &exe_path[..idx];
+    match parent.len() {
+        0 => None,
+        // `C:` alone names the drive's current directory, not its root.
+        2 if parent.ends_with(':') => Some(&exe_path[..idx + 1]),
+        _ => Some(parent),
+    }
+}
+
+/// Builds the caller's path-expansion context: the live DOS drive map plus
+/// the caller's real profile folder when Windows reports one, falling back to
+/// `C:\Users\<username>` otherwise.
+fn build_expansion_context(
+    username: &str,
+    profile_dir: Option<String>,
+) -> Result<ExpansionContext, String> {
     let mut drive_map = BTreeMap::new();
     for letter in 'A'..='Z' {
         let dos = to_wide_nul(&format!("{letter}:"));
@@ -630,6 +697,9 @@ fn build_expansion_context(username: &str) -> Result<ExpansionContext, String> {
         .ok_or_else(|| "could not resolve C: to an NT device path".to_string())?;
     let mut ctx = ExpansionContext::standard_windows(username, &c_vol);
     ctx.drive_map = drive_map;
+    if let Some(dir) = profile_dir {
+        ctx.set_user_profile(&dir);
+    }
     Ok(ctx)
 }
 
@@ -662,15 +732,17 @@ fn prepare_box_delta_dirs(
     create_dir_with_sddl(&format!(r"{box_dir}\Portal"), &owner_ro_sddl)?;
     create_dir_with_sddl(&format!(r"{box_dir}\Portal\In"), &owner_ro_sddl)?;
     create_dir_with_sddl(&format!(r"{box_dir}\Portal\Out"), &owner_low_rw_sddl)?;
-    write_locked_owner_sid(&box_dir, owner_sid)?;
+    create_dir_with_sddl(&format!(r"{box_dir}\Temp"), &owner_low_rw_sddl)?;
+    write_locked_box_file(&box_dir, crate::box_store::OWNER_SID_FILE, owner_sid)?;
     Ok(())
 }
 
-/// Writes `owner.sid` protected by a `SYSTEM`/`Administrators`-only DACL so neither
-/// the sandbox nor another unprivileged user can spoof box ownership.
-fn write_locked_owner_sid(box_dir: &str, owner_sid: &str) -> Result<(), String> {
-    let path = format!(r"{box_dir}\{}", crate::box_store::OWNER_SID_FILE);
-    std::fs::write(&path, owner_sid).map_err(|e| format!("failed writing {path}: {e}"))?;
+/// Writes a broker-owned metadata file (`owner.sid`, `box.name`) into the box
+/// directory under a `SYSTEM`/`Administrators`-only DACL, so neither the
+/// sandbox nor another unprivileged user can spoof what the broker recorded.
+fn write_locked_box_file(box_dir: &str, file_name: &str, contents: &str) -> Result<(), String> {
+    let path = format!(r"{box_dir}\{file_name}");
+    std::fs::write(&path, contents).map_err(|e| format!("failed writing {path}: {e}"))?;
     apply_protected_sddl(Path::new(&path), "D:P(A;;GA;;;SY)(A;;GA;;;BA)", false)
 }
 

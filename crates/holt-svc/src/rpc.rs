@@ -36,6 +36,10 @@ pub struct BoxSummary {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StoredBoxSummary {
     pub box_id_hex: String,
+    /// Profile name the box was launched with; `None` for boxes created
+    /// before the broker recorded it.
+    #[serde(default)]
+    pub name: Option<String>,
     pub active: bool,
     pub fs_file_count: u64,
     pub fs_total_bytes: u64,
@@ -69,6 +73,9 @@ pub struct ProfileEntry {
 #[serde(tag = "cmd", rename_all = "kebab-case")]
 pub enum BrokerRequest {
     Ping,
+    /// Launches `exe_path` under `profile_toml`. An empty `exe_path` launches
+    /// the profile's `default_exe`; a missing `cwd` starts the process in its
+    /// executable's directory.
     Run {
         profile_toml: String,
         exe_path: String,

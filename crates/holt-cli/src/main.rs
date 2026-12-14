@@ -12,11 +12,38 @@ use holt_svc::rpc::{BrokerRequest, BrokerResponse};
 #[cfg(windows)]
 fn send_rpc(req: &BrokerRequest) -> Result<BrokerResponse, String> {
     use holt_svc::rpc::{BROKER_PIPE_NAME, read_frame, write_frame};
-    let mut pipe = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(BROKER_PIPE_NAME)
-        .map_err(|e| format!("failed to connect to {BROKER_PIPE_NAME}: {e}"))?;
+    use std::thread;
+    use std::time::Duration;
+
+    const ERROR_PIPE_BUSY: i32 = 231;
+    let mut pipe = None;
+    let mut last_err = None;
+    for attempt in 0..40 {
+        match fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(BROKER_PIPE_NAME)
+        {
+            Ok(p) => {
+                pipe = Some(p);
+                break;
+            }
+            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) && attempt < 39 => {
+                last_err = Some(e);
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => {
+                last_err = Some(e);
+                break;
+            }
+        }
+    }
+    let mut pipe = pipe.ok_or_else(|| {
+        let err = last_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "pipe unavailable".to_string());
+        format!("failed to connect to {BROKER_PIPE_NAME}: {err}")
+    })?;
     write_frame(&mut pipe, req).map_err(|e| format!("failed to write RPC request: {e}"))?;
     read_frame(&mut pipe).map_err(|e| format!("failed to read RPC response: {e}"))
 }
@@ -28,7 +55,7 @@ fn send_rpc(_req: &BrokerRequest) -> Result<BrokerResponse, String> {
 
 fn usage() -> ! {
     eprintln!(
-        "Usage:\n  holt ping\n  holt ps\n  holt boxes\n  holt stats <box-id>\n  holt diff <box-id>\n  holt wipe <box-id>\n  holt kill <box-id>\n  holt portal import <box-id> <host-file> [dest-name]\n  holt portal export <box-id> <portal-name> <host-dest>\n  holt portal paste <box-id> <text>\n  holt install --name <app> [--shim] <archive.zip|setup.exe|pkg.msi> [-- args...]\n  holt run --profile <file.toml> [--no-wait] [--cwd <dir>] -- <exe> [args...]"
+        "Usage:\n  holt ping\n  holt ps\n  holt boxes\n  holt stats <box-id>\n  holt diff <box-id>\n  holt wipe <box-id>\n  holt kill <box-id>\n  holt portal import <box-id> <host-file> [dest-name]\n  holt portal export <box-id> <portal-name> <host-dest>\n  holt portal paste <box-id> <text>\n  holt save-profile --name <app> <profile.toml>\n  holt install --name <app> [--shim] <archive.zip|setup.exe|pkg.msi> [-- args...]\n  holt run --profile <file.toml> [--no-wait] [--cwd <dir>] [-- <exe> [args...]]"
     );
     process::exit(2);
 }
@@ -74,6 +101,7 @@ fn main() {
             }
         }
         "portal" => parse_portal_args(&args[1..]),
+        "save-profile" => parse_save_profile_args(&args[1..]),
         "install" => parse_install_args(&args[1..]),
         "run" => parse_run_args(&args[1..]),
         _ => usage(),
@@ -147,14 +175,20 @@ fn main() {
             } else {
                 for b in boxes {
                     let state = if b.active { "active" } else { "stopped" };
+                    let name = b.name.as_deref().unwrap_or("-");
                     match &b.fs_scan_error {
                         None => println!(
-                            "{}  state={}  fs_files={}  fs_bytes={}  reg_hive={}",
-                            b.box_id_hex, state, b.fs_file_count, b.fs_total_bytes, b.has_reg_hive
+                            "{}  state={}  name={}  fs_files={}  fs_bytes={}  reg_hive={}",
+                            b.box_id_hex,
+                            state,
+                            name,
+                            b.fs_file_count,
+                            b.fs_total_bytes,
+                            b.has_reg_hive
                         ),
                         Some(e) => println!(
-                            "{}  state={}  fs_scan_error={}  reg_hive={}",
-                            b.box_id_hex, state, e, b.has_reg_hive
+                            "{}  state={}  name={}  fs_scan_error={}  reg_hive={}",
+                            b.box_id_hex, state, name, e, b.has_reg_hive
                         ),
                     }
                 }
@@ -318,6 +352,37 @@ fn parse_portal_args(args: &[String]) -> BrokerRequest {
     }
 }
 
+fn parse_save_profile_args(args: &[String]) -> BrokerRequest {
+    let mut name: Option<String> = None;
+    let mut toml_path: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--name" => {
+                name = args.get(i + 1).cloned();
+                i += 2;
+            }
+            other if toml_path.is_none() => {
+                toml_path = Some(other.to_string());
+                i += 1;
+            }
+            _ => usage(),
+        }
+    }
+    let (Some(name), Some(toml_path)) = (name, toml_path) else {
+        eprintln!("error: --name <app> and <profile.toml> are required");
+        usage();
+    };
+    let toml = match fs::read_to_string(&toml_path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error: failed to read profile '{toml_path}': {e}");
+            process::exit(1);
+        }
+    };
+    BrokerRequest::SaveProfile { name, toml }
+}
+
 fn parse_install_args(args: &[String]) -> BrokerRequest {
     let mut name: Option<String> = None;
     let mut use_shim = false;
@@ -399,17 +464,34 @@ fn parse_run_args(args: &[String]) -> BrokerRequest {
         eprintln!("error: --profile <file.toml> is required");
         usage();
     };
-    let Some(exe_path) = args.get(i).cloned() else {
-        eprintln!("error: target executable path is required");
-        usage();
-    };
-    let exe_args = args[i + 1..].to_vec();
     let profile_toml = match fs::read_to_string(&profile_path) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("error: failed to read profile '{profile_path}': {e}");
             process::exit(1);
         }
+    };
+    let (exe_path, exe_args) = if let Some(exe) = args.get(i).cloned() {
+        (exe, args[i + 1..].to_vec())
+    } else {
+        // No executable named: the broker launches the profile's `default_exe`,
+        // expanding its variables against the caller's real directories.
+        let parsed = match holt_policy::Profile::from_toml(&profile_toml) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("error: invalid profile '{profile_path}': {e}");
+                process::exit(1);
+            }
+        };
+        if parsed
+            .default_exe
+            .as_deref()
+            .is_none_or(|exe| exe.trim().is_empty())
+        {
+            eprintln!("error: target executable path is required (or set default_exe in profile)");
+            usage();
+        }
+        (String::new(), Vec::new())
     };
 
     BrokerRequest::Run {
