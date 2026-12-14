@@ -185,10 +185,16 @@ pub fn extract_zip_safely(archive_path: &Path, dest_dir: &Path) -> Result<u64, S
         let mut entry = zip
             .by_index(idx)
             .map_err(|e| format!("failed reading zip entry {idx}: {e}"))?;
+        let entry_name = entry
+            .name()
+            .map_err(|e| format!("archive entry {idx} has invalid name: {e}"))?
+            .into_owned();
+        if entry.is_symlink() {
+            return Err(format!("archive entry '{entry_name}' is a symlink"));
+        }
         let Some(rel) = entry.enclosed_name() else {
             return Err(format!(
-                "archive entry '{}' contains path traversal",
-                entry.name()
+                "archive entry '{entry_name}' contains path traversal"
             ));
         };
         if rel.components().any(|c| {
@@ -198,8 +204,7 @@ pub fn extract_zip_safely(archive_path: &Path, dest_dir: &Path) -> Result<u64, S
             )
         }) {
             return Err(format!(
-                "archive entry '{}' is not a safe relative path",
-                entry.name()
+                "archive entry '{entry_name}' is not a safe relative path"
             ));
         }
         let target = dest_dir.join(&rel);
@@ -217,7 +222,7 @@ pub fn extract_zip_safely(archive_path: &Path, dest_dir: &Path) -> Result<u64, S
         loop {
             let n = entry
                 .read(&mut copy_buf)
-                .map_err(|e| format!("failed reading {}: {e}", entry.name()))?;
+                .map_err(|e| format!("failed reading {entry_name}: {e}"))?;
             if n == 0 {
                 break;
             }
