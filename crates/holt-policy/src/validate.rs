@@ -41,6 +41,19 @@ impl ExpansionContext {
         }
     }
 
+    /// Re-points every per-user directory at `profile_dir`, the user's real
+    /// profile folder. Windows does not guarantee it is `C:\Users\<account
+    /// name>`: renamed accounts, Microsoft accounts, and name collisions all
+    /// produce a folder that differs from the account name.
+    pub fn set_user_profile(&mut self, profile_dir: &str) {
+        let profile = profile_dir.trim().trim_end_matches('\\');
+        self.app_data = format!(r"{profile}\AppData\Roaming");
+        self.local_app_data = format!(r"{profile}\AppData\Local");
+        self.documents = format!(r"{profile}\Documents");
+        self.saved_games = format!(r"{profile}\Saved Games");
+        self.user_profile = profile.to_string();
+    }
+
     fn lookup_var(&self, name: &str, app_dir: Option<&str>) -> Result<String, PolicyError> {
         match name.to_ascii_uppercase().as_str() {
             "USERPROFILE" => Ok(self.user_profile.clone()),
@@ -261,4 +274,68 @@ pub fn validate_direct_rw_target(
     }
 
     Ok(())
+}
+
+/// Returns `true` if `raw` resolves to a volume root, broad user/system
+/// directory (`Downloads`, `Desktop`, `Documents`, `%USERPROFILE%`,
+/// `Program Files`, `C:\Windows`, etc.), sensitive credential store, or fails
+/// policy path validation. Ad-hoc launchers use this to avoid exposing whole
+/// user directories as `app_dir` when launching a standalone executable.
+pub fn is_broad_or_sensitive_dir(raw: &str, ctx: &ExpansionContext) -> bool {
+    let Ok(target) = resolve_policy_path(raw, ctx, None) else {
+        return true;
+    };
+    validate_direct_rw_target(raw, &target, ctx).is_err()
+}
+
+/// [`is_broad_or_sensitive_dir`] for callers that only have the path itself:
+/// no resolved drive map and no known user. Every drive letter is accepted,
+/// and a path under `<drive>:\Users\<name>` is judged against that user's
+/// profile, so `D:\Games\Foo` is specific while `D:\`, `E:\Users\Bob` and
+/// `C:\Users\Alice\Downloads` are broad.
+pub fn is_broad_host_dir(dir: &str) -> bool {
+    let trimmed = dir.trim().trim_end_matches('\\');
+    if trimmed.is_empty() {
+        return true;
+    }
+    let mut parts = trimmed.split('\\');
+    let (drive, users, user) = (parts.next(), parts.next(), parts.next());
+    let mut ctx = ExpansionContext::standard_windows("Public", LEXICAL_VOLUME_C);
+    for letter in 'A'..='Z' {
+        ctx.drive_map
+            .entry(letter)
+            .or_insert_with(|| format!(r"\Device\HoltLexicalVolume{letter}"));
+    }
+    if let (Some(drive), Some(users), Some(user)) = (drive, users, user)
+        && drive.len() == 2
+        && drive.ends_with(':')
+        && users.eq_ignore_ascii_case("Users")
+        && !user.is_empty()
+    {
+        ctx.set_user_profile(&format!(r"{drive}\{users}\{user}"));
+    }
+    is_broad_or_sensitive_dir(dir, &ctx)
+}
+
+/// Placeholder NT volume for [`is_broad_host_dir`]; never sent to the driver.
+const LEXICAL_VOLUME_C: &str = r"\Device\HoltLexicalVolumeC";
+
+/// Expands `profile.default_exe` (including `%APP_DIR%`) into the Win32 path
+/// to launch when a run names no executable, validating it like every other
+/// policy path. Returns `None` when the profile declares no default.
+pub fn resolve_default_exe(
+    default_exe: Option<&str>,
+    app_dir: Option<&str>,
+    ctx: &ExpansionContext,
+) -> Result<Option<String>, PolicyError> {
+    let Some(raw) = default_exe.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let expanded_app_dir = match app_dir {
+        Some(dir) => Some(expand_variables(dir.trim(), ctx, None)?),
+        None => None,
+    };
+    let expanded = expand_variables(raw, ctx, expanded_app_dir.as_deref())?;
+    resolve_policy_path(&expanded, ctx, None)?;
+    Ok(Some(expanded))
 }

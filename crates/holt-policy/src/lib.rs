@@ -18,7 +18,8 @@ pub use schema::{
     ProfileTier, ResourceLimits, TokenModel,
 };
 pub use validate::{
-    ExpansionContext, expand_variables, resolve_policy_path, validate_direct_rw_target,
+    ExpansionContext, expand_variables, is_broad_host_dir, is_broad_or_sensitive_dir,
+    resolve_default_exe, resolve_policy_path, validate_direct_rw_target,
 };
 
 /// Output of compiling a [`Profile`] into kernel-ready `holt-abi` format.
@@ -93,6 +94,12 @@ pub fn compile_profile(
             .insert(&app_nt, app_mode, POLICY_NODE_FLAG_MOUNT_ROOT)
             .map_err(PolicyError::AbiCompile)?;
     }
+
+    resolve_default_exe(
+        profile.default_exe.as_deref(),
+        profile.app_dir.as_deref(),
+        ctx,
+    )?;
 
     for rule in &profile.mounts {
         let nt = resolve_policy_path(&rule.path, ctx, expanded_app_dir.as_deref())?;
@@ -323,6 +330,138 @@ mod tests {
         ] {
             let err = Profile::from_toml(&format!("name = 'bad'\n{bad}")).unwrap_err();
             assert!(matches!(err, PolicyError::InvalidLimit(_)), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn validates_default_exe_and_broad_dir_guard() {
+        let ok = r#"
+            name = "indie-game"
+            app_dir = 'D:\Games\Indie'
+            default_exe = '%APP_DIR%\game.exe'
+
+            [mitigations]
+            allow_low_label_image_loads = true
+        "#;
+        let p = Profile::from_toml(ok).unwrap();
+        assert_eq!(p.default_exe.as_deref(), Some(r"%APP_DIR%\game.exe"));
+        assert!(p.mitigations.allow_low_label_image_loads);
+        let compiled = compile_profile(&p, &ctx()).unwrap();
+        assert!(compiled.mitigations.allow_low_label_image_loads);
+
+        // Round-trip serialization preserves fields cleanly.
+        let rendered = toml::to_string_pretty(&p).unwrap();
+        assert_eq!(Profile::from_toml(&rendered).unwrap(), p);
+
+        // Traversal or UNC in default_exe must be rejected.
+        let bad = "name = 'bad'\ndefault_exe = '\\\\server\\share\\x.exe'\n";
+        assert!(compile_profile(&Profile::from_toml(bad).unwrap(), &ctx()).is_err());
+
+        let c = ctx();
+        assert!(is_broad_or_sensitive_dir(r"C:\Users\Alice\Downloads", &c));
+        assert!(is_broad_or_sensitive_dir(r"C:\Users\Alice\Desktop", &c));
+        assert!(is_broad_or_sensitive_dir(r"C:\Program Files", &c));
+        assert!(is_broad_or_sensitive_dir(r"C:\", &c));
+        assert!(!is_broad_or_sensitive_dir(
+            r"C:\Users\Alice\Downloads\GameRepack",
+            &c
+        ));
+        assert!(!is_broad_or_sensitive_dir(r"D:\Games\Indie", &c));
+    }
+
+    #[test]
+    fn lexical_broad_dir_guard_judges_every_drive_by_its_path() {
+        // A source on a drive other than C: is specific unless its path is broad.
+        assert!(!is_broad_host_dir(r"D:\Installers\Game"));
+        assert!(!is_broad_host_dir(r"E:\Repacks\Hades II\"));
+        assert!(!is_broad_host_dir(r"C:\Users\Alice\Downloads\GameRepack"));
+        assert!(!is_broad_host_dir(r"C:\HoltApps\demo"));
+
+        assert!(is_broad_host_dir(r"D:\"));
+        assert!(is_broad_host_dir(r"D:"));
+        assert!(is_broad_host_dir(r"C:\Users\Alice\Downloads"));
+        assert!(is_broad_host_dir(r"C:\Users\Alice\Desktop\"));
+        assert!(is_broad_host_dir(r"C:\Users\Alice"));
+        assert!(is_broad_host_dir(r"C:\Users\Alice\.ssh"));
+        assert!(is_broad_host_dir(r"C:\Users"));
+        assert!(is_broad_host_dir(r"C:\Program Files"));
+        assert!(is_broad_host_dir(r"C:\Windows\Temp"));
+        // A profile relocated to another drive is still a profile.
+        assert!(is_broad_host_dir(r"E:\Users\Bob"));
+        assert!(is_broad_host_dir(r"E:\Users\Bob\Documents"));
+        assert!(!is_broad_host_dir(r"E:\Users\Bob\Documents\My Games\Hades"));
+
+        assert!(is_broad_host_dir(""));
+        assert!(is_broad_host_dir(r"\\server\share\setup"));
+        assert!(is_broad_host_dir(r"relative\dir"));
+    }
+
+    #[test]
+    fn default_exe_expands_every_policy_variable() {
+        let c = ctx();
+        let resolve = |exe: &str, app_dir: Option<&str>| {
+            resolve_default_exe(Some(exe), app_dir, &c).map(Option::unwrap)
+        };
+        assert_eq!(
+            resolve(r"%APP_DIR%\bin\game.exe", Some(r"D:\Games\Indie")).unwrap(),
+            r"D:\Games\Indie\bin\game.exe"
+        );
+        // Variable names match case-insensitively, as everywhere else in a profile.
+        assert_eq!(
+            resolve(r"%app_dir%\game.exe", Some(r"D:\Games\Indie")).unwrap(),
+            r"D:\Games\Indie\game.exe"
+        );
+        assert_eq!(
+            resolve(r"%LOCALAPPDATA%\Programs\Tool\tool.exe", None).unwrap(),
+            r"C:\Users\Alice\AppData\Local\Programs\Tool\tool.exe"
+        );
+        assert_eq!(
+            resolve(r"%APP_DIR%\x.exe", Some(r"%PROGRAMDATA%\Vendor")).unwrap(),
+            r"C:\ProgramData\Vendor\x.exe"
+        );
+        assert!(matches!(
+            resolve(r"%APP_DIR%\x.exe", None),
+            Err(PolicyError::UnsetAppDirVariable)
+        ));
+        assert!(resolve(r"D:\Games\..\x.exe", None).is_err());
+        assert_eq!(resolve_default_exe(None, None, &c).unwrap(), None);
+        assert_eq!(resolve_default_exe(Some("  "), None, &c).unwrap(), None);
+    }
+
+    #[test]
+    fn real_profile_folder_replaces_the_account_name_guess() {
+        // Account "Alice" whose profile folder is `C:\Users\alice.CORP`.
+        let mut c = ctx();
+        c.set_user_profile(r"C:\Users\alice.CORP\");
+        assert_eq!(c.user_profile, r"C:\Users\alice.CORP");
+        assert_eq!(
+            expand_variables(r"%APPDATA%\Game", &c, None).unwrap(),
+            r"C:\Users\alice.CORP\AppData\Roaming\Game"
+        );
+
+        // The real folder is what gets denied and what the broad/sensitive
+        // guards protect; the guessed `C:\Users\Alice` no longer matters.
+        let profile = Profile::from_toml("name = 'p'\n").unwrap();
+        let compiled = compile_profile(&profile, &c).unwrap();
+        let key =
+            CanonicalNtPath::parse_str(r"\Device\HarddiskVolume3\Users\alice.CORP\.ssh\id_ed25519")
+                .unwrap();
+        assert_eq!(compiled.trie.lookup(&key).mode, MountMode::Deny);
+
+        for broad in [
+            r"C:\Users\alice.CORP",
+            r"C:\Users\alice.CORP\Documents",
+            r"C:\Users\alice.CORP\.ssh",
+        ] {
+            let toml = format!("name = 'p'\nsave_paths = ['{broad}']\n");
+            let err = compile_profile(&Profile::from_toml(&toml).unwrap(), &c).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    PolicyError::BroadDirectoryDenied(_) | PolicyError::SensitiveDirectoryDenied(_)
+                ),
+                "{broad}: {err}"
+            );
         }
     }
 }

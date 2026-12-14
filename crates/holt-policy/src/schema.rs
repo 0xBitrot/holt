@@ -4,7 +4,7 @@ use std::fmt;
 
 use holt_abi::{AbiError, MountMode, NetworkMode, TierMode};
 use holt_vfs_core::PathError;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// Errors returned while parsing, validating, or compiling a sandbox profile.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,7 +76,7 @@ impl fmt::Display for PolicyError {
 impl std::error::Error for PolicyError {}
 
 /// Isolation tier configured in a TOML profile.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ProfileTier {
     #[default]
@@ -107,7 +107,7 @@ impl From<ProfileTier> for TierMode {
 }
 
 /// Network policy configured in a TOML profile.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ProfileNetwork {
     #[default]
@@ -127,7 +127,7 @@ impl From<ProfileNetwork> for NetworkMode {
 }
 
 /// Token isolation mode configured in a TOML profile.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum TokenModel {
     #[default]
@@ -145,7 +145,7 @@ impl TokenModel {
 }
 
 /// Optional Job Object resource quotas declared in `[limits]`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ResourceLimits {
     #[serde(default)]
@@ -176,17 +176,21 @@ impl ResourceLimits {
 }
 
 /// Optional process mitigation toggles declared in `[mitigations]`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MitigationPolicy {
     #[serde(default)]
     pub disable_win32k_syscalls: bool,
     #[serde(default)]
     pub disallow_dynamic_code: bool,
+    /// Opt-in escape hatch (used during offline sandboxed installs) allowing
+    /// the process to load Low-IL DLLs extracted into its own per-box `%TEMP%`.
+    #[serde(default)]
+    pub allow_low_label_image_loads: bool,
 }
 
 /// Mount mode parsed from a TOML profile entry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ProfileMountMode {
     Deny,
@@ -207,7 +211,7 @@ impl From<ProfileMountMode> for MountMode {
 }
 
 /// Explicit mount rule declared in a TOML profile.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MountRule {
     pub path: String,
@@ -215,7 +219,7 @@ pub struct MountRule {
 }
 
 /// HID firewall configuration inside a TOML profile.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HidConfig {
     #[serde(default = "default_true")]
@@ -235,7 +239,7 @@ fn default_true() -> bool {
 }
 
 /// Declarative sandbox profile loaded from TOML.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Profile {
     pub name: String,
@@ -249,6 +253,10 @@ pub struct Profile {
     pub read_only_app_dir: bool,
     #[serde(default)]
     pub app_dir: Option<String>,
+    /// Optional default executable path launched when running this profile
+    /// without specifying a binary explicitly (supports `%APP_DIR%`).
+    #[serde(default)]
+    pub default_exe: Option<String>,
     #[serde(default)]
     pub save_paths: Vec<String>,
     #[serde(default)]
