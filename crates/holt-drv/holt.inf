@@ -3,7 +3,7 @@ Signature   = "$Windows NT$"
 Class       = "ActivityMonitor"
 ClassGuid   = {b86dff51-a31e-4bac-b3cf-e8cfe75c9fc2}
 Provider    = %ProviderName%
-DriverVer   = 12/08/2026,0.1.0.0
+DriverVer   = 12/14/2026,0.1.1.0
 PnpLockdown = 1
 
 [DestinationDirs]

@@ -184,18 +184,19 @@ checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 
 [[package]]
 name = "holt-abi"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "holt-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
+ "holt-policy",
  "holt-svc",
 ]
 
 [[package]]
 name = "holt-drv"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "holt-abi",
  "holt-hid",
@@ -204,11 +205,11 @@ dependencies = [
 
 [[package]]
 name = "holt-hid"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "holt-policy"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "holt-abi",
  "holt-vfs-core",
@@ -218,14 +219,14 @@ dependencies = [
 
 [[package]]
 name = "holt-shim"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "windows-sys 0.59.0",
 ]
 
 [[package]]
 name = "holt-svc"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "holt-abi",
  "holt-hid",
@@ -239,14 +240,14 @@ dependencies = [
 
 [[package]]
 name = "holt-torture"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "windows-sys 0.59.0",
 ]
 
 [[package]]
 name = "holt-vfs-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "holt-abi",
  "proptest",
