@@ -1,0 +1,157 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: Format, tests, and clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check shell script syntax
+        run: bash -n scripts/build-driver.sh scripts/build-windows.sh scripts/package-cab.sh
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+      - name: Run holt-vfs-core oracle and property tests
+        run: cargo test -p holt-vfs-core --all-features
+
+      - name: Clippy (Linux host)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Clippy (Windows user-mode target)
+        run: cargo clippy --target x86_64-pc-windows-msvc --workspace --exclude holt-drv --all-targets -- -D warnings
+
+  deny:
+    name: License and advisory audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@cargo-deny
+      - name: Check advisories, licenses, bans, and sources
+        run: cargo deny check advisories licenses bans sources
+
+  driver-and-cross:
+    name: Kernel driver build, PE audit, and CAB packaging
+    runs-on: ubuntu-latest
+    env:
+      WDK_NUPKG_VER: "10.0.26100.6584"
+      XWIN_VER: "0.10.0"
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Configure SDK paths
+        run: |
+          echo "WDK_ROOT=${RUNNER_TEMP}/wdk-x64" >> "$GITHUB_ENV"
+          echo "XWIN_ROOT=${RUNNER_TEMP}/xwin" >> "$GITHUB_ENV"
+
+      - name: Install LLVM toolchain and CAB packager
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld llvm gcab unzip
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: driver-cross
+
+      - name: Cache WDK and Windows SDK (xwin)
+        id: sdk-cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            ${{ runner.temp }}/wdk-x64
+            ${{ runner.temp }}/xwin
+          key: wdk-${{ env.WDK_NUPKG_VER }}-xwin-${{ env.XWIN_VER }}-v1
+
+      - name: Fetch WDK headers/libs and xwin SDK
+        if: steps.sdk-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p "$WDK_ROOT" "$XWIN_ROOT"
+
+          WDK_ZIP="${RUNNER_TEMP}/wdk.nupkg"
+          curl -fsSL \
+            "https://api.nuget.org/v3-flatcontainer/microsoft.windows.wdk.x64/${WDK_NUPKG_VER}/microsoft.windows.wdk.x64.${WDK_NUPKG_VER}.nupkg" \
+            -o "$WDK_ZIP"
+          unzip -q "$WDK_ZIP" \
+            'c/Include/10.0.26100.0/km/*' \
+            'c/Include/10.0.26100.0/shared/*' \
+            'c/Lib/10.0.26100.0/km/x64/*' \
+            -d "$RUNNER_TEMP/wdk-extract"
+          mv "$RUNNER_TEMP/wdk-extract/c/Include" "$WDK_ROOT/Include"
+          mv "$RUNNER_TEMP/wdk-extract/c/Lib" "$WDK_ROOT/Lib"
+          rm -rf "$WDK_ZIP" "$RUNNER_TEMP/wdk-extract"
+
+          XWIN_TGZ="${RUNNER_TEMP}/xwin.tar.gz"
+          curl -fsSL \
+            "https://github.com/Jake-Shadle/xwin/releases/download/${XWIN_VER}/xwin-${XWIN_VER}-x86_64-unknown-linux-musl.tar.gz" \
+            -o "$XWIN_TGZ"
+          tar -xzf "$XWIN_TGZ" -C "$RUNNER_TEMP"
+          "${RUNNER_TEMP}/xwin-${XWIN_VER}-x86_64-unknown-linux-musl/xwin" \
+            --accept-license --arch x86_64 splat --output "$XWIN_ROOT"
+          rm -rf "$XWIN_TGZ" "${RUNNER_TEMP}/xwin-${XWIN_VER}-x86_64-unknown-linux-musl"
+
+      - name: Build and PE-audit holt.sys
+        run: ./scripts/build-driver.sh --out "${RUNNER_TEMP}/dist"
+
+      - name: Cross-compile Windows user-mode binaries
+        run: ./scripts/build-windows.sh --out "${RUNNER_TEMP}/dist"
+
+      - name: Package Partner Center CAB
+        run: ./scripts/package-cab.sh --dist "${RUNNER_TEMP}/dist" --out "${RUNNER_TEMP}/cab"
+
+  windows-test:
+    name: Native Windows tests and release build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run Windows unit tests
+        run: cargo test --workspace --exclude holt-drv
+
+      - name: Build Windows user-mode release binaries
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
+          CARGO_PROFILE_RELEASE_DEBUG: "0"
+          CARGO_PROFILE_RELEASE_STRIP: "symbols"
+        run: cargo build --release -p holt-svc -p holt-cli -p holt-shim -p holt-torture

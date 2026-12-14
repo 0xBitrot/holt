@@ -1,0 +1,264 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to stage (defaults to current ref name)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Verify tests, lints, and licenses
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - run: cargo fmt --check
+      - run: cargo test --workspace
+      - run: cargo test -p holt-vfs-core --all-features
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - uses: taiki-e/install-action@cargo-deny
+      - name: Check advisories, licenses, bans, and sources
+        run: cargo deny check advisories licenses bans sources
+
+  build-driver:
+    name: Build holt.sys and Partner Center CAB
+    needs: verify
+    runs-on: ubuntu-latest
+    env:
+      WDK_NUPKG_VER: "10.0.26100.6584"
+      XWIN_VER: "0.10.0"
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Configure SDK paths
+        run: |
+          echo "WDK_ROOT=${RUNNER_TEMP}/wdk-x64" >> "$GITHUB_ENV"
+          echo "XWIN_ROOT=${RUNNER_TEMP}/xwin" >> "$GITHUB_ENV"
+
+      - name: Resolve release tag
+        id: meta
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Install LLVM toolchain and CAB packager
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld llvm gcab unzip
+
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-driver
+
+      - name: Cache WDK and Windows SDK (xwin)
+        id: sdk-cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            ${{ runner.temp }}/wdk-x64
+            ${{ runner.temp }}/xwin
+          key: wdk-${{ env.WDK_NUPKG_VER }}-xwin-${{ env.XWIN_VER }}-v1
+
+      - name: Fetch WDK headers/libs and xwin SDK
+        if: steps.sdk-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p "$WDK_ROOT" "$XWIN_ROOT"
+
+          WDK_ZIP="${RUNNER_TEMP}/wdk.nupkg"
+          curl -fsSL \
+            "https://api.nuget.org/v3-flatcontainer/microsoft.windows.wdk.x64/${WDK_NUPKG_VER}/microsoft.windows.wdk.x64.${WDK_NUPKG_VER}.nupkg" \
+            -o "$WDK_ZIP"
+          unzip -q "$WDK_ZIP" \
+            'c/Include/10.0.26100.0/km/*' \
+            'c/Include/10.0.26100.0/shared/*' \
+            'c/Lib/10.0.26100.0/km/x64/*' \
+            -d "$RUNNER_TEMP/wdk-extract"
+          mv "$RUNNER_TEMP/wdk-extract/c/Include" "$WDK_ROOT/Include"
+          mv "$RUNNER_TEMP/wdk-extract/c/Lib" "$WDK_ROOT/Lib"
+          rm -rf "$WDK_ZIP" "$RUNNER_TEMP/wdk-extract"
+
+          XWIN_TGZ="${RUNNER_TEMP}/xwin.tar.gz"
+          curl -fsSL \
+            "https://github.com/Jake-Shadle/xwin/releases/download/${XWIN_VER}/xwin-${XWIN_VER}-x86_64-unknown-linux-musl.tar.gz" \
+            -o "$XWIN_TGZ"
+          tar -xzf "$XWIN_TGZ" -C "$RUNNER_TEMP"
+          "${RUNNER_TEMP}/xwin-${XWIN_VER}-x86_64-unknown-linux-musl/xwin" \
+            --accept-license --arch x86_64 splat --output "$XWIN_ROOT"
+          rm -rf "$XWIN_TGZ" "${RUNNER_TEMP}/xwin-${XWIN_VER}-x86_64-unknown-linux-musl"
+
+      - name: Build and PE-audit holt.sys
+        run: ./scripts/build-driver.sh --out "${RUNNER_TEMP}/driver-dist"
+
+      - name: Build Partner Center attestation CAB
+        run: |
+          ./scripts/package-cab.sh \
+            --dist "${RUNNER_TEMP}/driver-dist" \
+            --out "${RUNNER_TEMP}/cab-out" \
+            --name "holt-${{ steps.meta.outputs.tag }}-attestation.cab"
+          mkdir -p "${RUNNER_TEMP}/driver-upload"
+          cp "${RUNNER_TEMP}/driver-dist/holt.sys" "${RUNNER_TEMP}/driver-upload/"
+          cp "${RUNNER_TEMP}/driver-dist/holt.inf" "${RUNNER_TEMP}/driver-upload/"
+          cp "${RUNNER_TEMP}/cab-out/holt-${{ steps.meta.outputs.tag }}-attestation.cab" "${RUNNER_TEMP}/driver-upload/"
+          cp "${RUNNER_TEMP}/cab-out/holt.ddf" "${RUNNER_TEMP}/driver-upload/"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: driver-artifacts
+          path: ${{ runner.temp }}/driver-upload/*
+
+  build-windows:
+    name: Build Windows user-mode release binaries
+    needs: verify
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-windows
+
+      - name: Run Windows unit tests
+        run: cargo test --workspace --exclude holt-drv
+
+      - name: Build release binaries
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
+          CARGO_PROFILE_RELEASE_DEBUG: "0"
+          CARGO_PROFILE_RELEASE_STRIP: "symbols"
+        run: cargo build --release -p holt-svc -p holt-cli -p holt-shim -p holt-torture
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-artifacts
+          path: |
+            target/release/holt-svc.exe
+            target/release/holt.exe
+            target/release/holt_shim.dll
+            target/release/holt-torture.exe
+
+  draft-release:
+    name: Assemble archives, SBOM, checksums, and draft release
+    needs: [build-driver, build-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Resolve release tag
+        id: meta
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: driver-artifacts
+          path: ${{ runner.temp }}/stage/driver
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: windows-artifacts
+          path: ${{ runner.temp }}/stage/win
+
+      - name: Prepare release staging directory
+        run: mkdir -p "${RUNNER_TEMP}/release"
+
+      - name: Generate SPDX SBOM
+        uses: anchore/sbom-action@v0
+        with:
+          path: .
+          format: spdx-json
+          output-file: ${{ runner.temp }}/release/holt-${{ steps.meta.outputs.tag }}-sbom.spdx.json
+          upload-artifact: false
+
+      - name: Package release archive and SHA-256 checksums
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          REL="${RUNNER_TEMP}/release"
+          BUNDLE="${RUNNER_TEMP}/bundle/holt-${TAG}-win64"
+          mkdir -p "$REL" "$BUNDLE"
+
+          cp "${RUNNER_TEMP}/stage/driver/holt.sys" "$BUNDLE/"
+          cp "${RUNNER_TEMP}/stage/driver/holt.inf" "$BUNDLE/"
+          cp "${RUNNER_TEMP}/stage/win/holt-svc.exe" "$BUNDLE/"
+          cp "${RUNNER_TEMP}/stage/win/holt.exe" "$BUNDLE/"
+          cp "${RUNNER_TEMP}/stage/win/holt_shim.dll" "$BUNDLE/"
+          cp "${RUNNER_TEMP}/stage/win/holt-torture.exe" "$BUNDLE/"
+          cp LICENSE README.md SECURITY.md "$BUNDLE/"
+
+          (cd "${RUNNER_TEMP}/bundle" && zip -qr "${REL}/holt-${TAG}-win64-unsigned.zip" "holt-${TAG}-win64")
+          cp "${RUNNER_TEMP}/stage/driver/holt-${TAG}-attestation.cab" "$REL/"
+
+          (cd "$REL" && sha256sum \
+            "holt-${TAG}-win64-unsigned.zip" \
+            "holt-${TAG}-attestation.cab" \
+            "holt-${TAG}-sbom.spdx.json" > SHA256SUMS.txt)
+          cat "${REL}/SHA256SUMS.txt"
+
+      - name: Upload staged release bundle as workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ steps.meta.outputs.tag }}
+          path: ${{ runner.temp }}/release/*
+
+      - name: Create Draft GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          REL="${RUNNER_TEMP}/release"
+          NOTES="${RUNNER_TEMP}/release-notes.md"
+          cat > "$NOTES" <<EOF
+          ## Unsigned build staging (${TAG})
+
+          - \`holt-${TAG}-attestation.cab\`: staged \`holt.sys\` and \`holt.inf\` for EV signing and Microsoft Partner Center Attestation Signing.
+          - \`holt-${TAG}-win64-unsigned.zip\`: unsigned binaries for Windows Test Signing development machines.
+          - \`holt-${TAG}-sbom.spdx.json\`: SPDX software bill of materials.
+          - \`SHA256SUMS.txt\`: SHA-256 digests for all artifacts above.
+
+          Before publishing this draft, upload the Microsoft-signed driver package, Authenticode-signed user-mode binaries, and a GPG-signed \`SHA256SUMS.txt.asc\`.
+          EOF
+
+          PRERELEASE_FLAG=()
+          if [[ "$TAG" == v0.* || "$TAG" == *-* ]]; then
+            PRERELEASE_FLAG=(--prerelease)
+          fi
+
+          gh release create "$TAG" \
+            --draft \
+            ${PRERELEASE_FLAG[@]+"${PRERELEASE_FLAG[@]}"} \
+            --title "Holt ${TAG}" \
+            --notes-file "$NOTES" \
+            "${REL}/holt-${TAG}-win64-unsigned.zip" \
+            "${REL}/holt-${TAG}-attestation.cab" \
+            "${REL}/holt-${TAG}-sbom.spdx.json" \
+            "${REL}/SHA256SUMS.txt"
