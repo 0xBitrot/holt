@@ -227,7 +227,7 @@ if [[ "$DO_SIGN" -eq 1 ]]; then
   rm -f "$SIGNED_TMP"
   echo "==> Test-signing $OUT_SYS with osslsigncode"
   osslsigncode sign -pkcs12 "$PFX" -pass "" -n "Holt Dev Test Driver" \
-    -h sha256 -in "$OUT_SYS" -out "$SIGNED_TMP" >/dev/null
+    -h sha256 -ph -in "$OUT_SYS" -out "$SIGNED_TMP" >/dev/null
   mv -f "$SIGNED_TMP" "$OUT_SYS"
   osslsigncode verify -CAfile "$CER" -in "$OUT_SYS" >/dev/null
   cp -f "$CER" "$SIGN_DIR/holt-test.cer"

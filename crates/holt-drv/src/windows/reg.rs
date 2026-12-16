@@ -16,19 +16,20 @@ use holt_vfs_core::{
 use super::ffi::{
     CmCallbackGetKeyObjectIDEx, CmCallbackReleaseKeyObjectIDEx, CmRegisterCallbackEx,
     CmUnRegisterCallback, ExGetPreviousMode, KERNEL_MODE, KEY_ALL_ACCESS, KEY_EXPLICIT_WRITE_MASK,
-    MAXIMUM_ALLOWED, NtStatus, ObReferenceObjectByHandle, PsGetCurrentProcessId,
-    REG_NT_CALLBACK_OBJECT_CONTEXT_CLEANUP, REG_NT_POST_DELETE_KEY, REG_NT_POST_DELETE_VALUE_KEY,
-    REG_NT_POST_RENAME_KEY, REG_NT_POST_SET_VALUE_KEY, REG_NT_PRE_CREATE_KEY_EX,
-    REG_NT_PRE_DELETE_KEY, REG_NT_PRE_DELETE_VALUE_KEY, REG_NT_PRE_ENUMERATE_KEY,
-    REG_NT_PRE_ENUMERATE_VALUE_KEY, REG_NT_PRE_OPEN_KEY_EX, REG_NT_PRE_QUERY_KEY,
-    REG_NT_PRE_QUERY_VALUE_KEY, REG_NT_PRE_RENAME_KEY, REG_NT_PRE_SET_INFORMATION_KEY,
-    REG_NT_PRE_SET_VALUE_KEY, RegCallbackContextCleanupInformation, RegCreateKeyInformationV1,
-    RegDeleteKeyInformation, RegDeleteValueKeyInformation, RegEnumerateKeyInformation,
-    RegEnumerateValueKeyInformation, RegPostOperationInformation, RegQueryKeyInformation,
-    RegQueryValueKeyInformation, RegRenameKeyInformation, RegSetInformationKeyInformation,
-    RegSetValueKeyInformation, STATUS_ACCESS_DENIED, STATUS_CALLBACK_BYPASS,
-    STATUS_INSUFFICIENT_RESOURCES, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND,
-    STATUS_SUCCESS, UnicodeString, ZwClose, ZwCreateKey, ZwOpenKey, with_nt_rel_object_attributes,
+    KEY_SET_HANDLE_TAGS_INFORMATION, MAXIMUM_ALLOWED, NtStatus, ObReferenceObjectByHandle,
+    PsGetCurrentProcessId, REG_NT_CALLBACK_OBJECT_CONTEXT_CLEANUP, REG_NT_POST_DELETE_KEY,
+    REG_NT_POST_DELETE_VALUE_KEY, REG_NT_POST_RENAME_KEY, REG_NT_POST_SET_VALUE_KEY,
+    REG_NT_PRE_CREATE_KEY_EX, REG_NT_PRE_DELETE_KEY, REG_NT_PRE_DELETE_VALUE_KEY,
+    REG_NT_PRE_ENUMERATE_KEY, REG_NT_PRE_ENUMERATE_VALUE_KEY, REG_NT_PRE_OPEN_KEY_EX,
+    REG_NT_PRE_QUERY_KEY, REG_NT_PRE_QUERY_VALUE_KEY, REG_NT_PRE_RENAME_KEY,
+    REG_NT_PRE_SET_INFORMATION_KEY, REG_NT_PRE_SET_VALUE_KEY, RegCallbackContextCleanupInformation,
+    RegCreateKeyInformationV1, RegDeleteKeyInformation, RegDeleteValueKeyInformation,
+    RegEnumerateKeyInformation, RegEnumerateValueKeyInformation, RegPostOperationInformation,
+    RegQueryKeyInformation, RegQueryValueKeyInformation, RegRenameKeyInformation,
+    RegSetInformationKeyInformation, RegSetValueKeyInformation, STATUS_ACCESS_DENIED,
+    STATUS_CALLBACK_BYPASS, STATUS_INSUFFICIENT_RESOURCES, STATUS_OBJECT_NAME_NOT_FOUND,
+    STATUS_OBJECT_PATH_NOT_FOUND, STATUS_SUCCESS, UnicodeString, ZwClose, ZwCreateKey, ZwOpenKey,
+    with_nt_rel_object_attributes,
 };
 use super::reg_enum::{
     RegKeyCache, handle_enumerate_key, handle_enumerate_value_key, handle_query_key,
@@ -222,7 +223,7 @@ unsafe extern "system" fn on_reg_callback(
         REG_NT_PRE_SET_INFORMATION_KEY => {
             // SAFETY: `arg2` is `PREG_SET_INFORMATION_KEY_INFORMATION`.
             let info = unsafe { &*arg2.cast::<RegSetInformationKeyInformation>() };
-            handle_pre_set_information_key(pid, &box_id, info.object)
+            handle_pre_set_information_key(pid, &box_id, info)
         }
         REG_NT_PRE_RENAME_KEY => {
             // SAFETY: `arg2` is `PREG_RENAME_KEY_INFORMATION`.
@@ -669,8 +670,46 @@ fn handle_post_delete_value_key(info: &mut RegPostOperationInformation) -> NtSta
     STATUS_SUCCESS
 }
 
-fn handle_pre_set_information_key(pid: u32, box_id: &[u8; 16], key_obj: *mut c_void) -> NtStatus {
-    if resolve_own_cow_overlay(pid, box_id, key_obj).is_err() {
+fn handle_pre_set_information_key(
+    pid: u32,
+    box_id: &[u8; 16],
+    info: &RegSetInformationKeyInformation,
+) -> NtStatus {
+    // `KeySetHandleTagsInformation` stores a 16-bit per-handle tag on the
+    // caller's own handle (used by `wow64.dll` and `RegOpenKeyExW` with
+    // `KEY_WOW64_64KEY` / `KEY_WOW64_32KEY`) without mutating any hive. Allow
+    // it on any non-secret key the box may open; keep all hive-mutating classes
+    // restricted to the box's own `OverlayCoW` hive.
+    if info.key_set_information_class == KEY_SET_HANDLE_TAGS_INFORMATION {
+        let Ok(full_upper) = resolve_object_reg_path(info.object) else {
+            BOX_TABLE.record_denied_open(pid);
+            return STATUS_ACCESS_DENIED;
+        };
+        let logical_upper = match classify_reg_overlay(&full_upper, box_id) {
+            RegOverlayMatch::HostKey => {
+                if is_reg_a_path(&full_upper) && full_upper.len() > REG_A_PREFIX_UPPER.len() {
+                    BOX_TABLE.record_denied_open(pid);
+                    return STATUS_ACCESS_DENIED;
+                }
+                full_upper
+            }
+            RegOverlayMatch::OwnBoxOverlay {
+                logical_key: Some(logical),
+            } => logical,
+            RegOverlayMatch::OwnBoxOverlay { logical_key: None } => return STATUS_SUCCESS,
+            RegOverlayMatch::OtherBoxOverlay => {
+                BOX_TABLE.record_denied_open(pid);
+                return STATUS_ACCESS_DENIED;
+            }
+        };
+        if classify_registry_path(&logical_upper) == RegDecision::DenyHostSecret {
+            BOX_TABLE.record_denied_open(pid);
+            return STATUS_ACCESS_DENIED;
+        }
+        return STATUS_SUCCESS;
+    }
+
+    if resolve_own_cow_overlay(pid, box_id, info.object).is_err() {
         return STATUS_ACCESS_DENIED;
     }
     BOX_TABLE.bump_reg_generation(pid);

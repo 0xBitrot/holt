@@ -5,17 +5,20 @@ use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr::{null, null_mut};
 
-use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE};
+use windows_sys::Win32::Foundation::{GetLastError, HANDLE};
 use windows_sys::Win32::Security::Authorization::{ConvertSidToStringSidW, ConvertStringSidToSidW};
 use windows_sys::Win32::Security::Isolation::{
     CreateAppContainerProfile, DeleteAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
 };
 use windows_sys::Win32::Security::{
     CheckTokenMembership, CreateRestrictedToken, DISABLE_MAX_PRIVILEGE, DuplicateTokenEx, FreeSid,
-    GetTokenInformation, LookupAccountSidW, SID_AND_ATTRIBUTES, SecurityIdentification,
-    SecurityImpersonation, SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID,
-    TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_IMPERSONATE, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
-    TOKEN_USER, TokenImpersonation, TokenIntegrityLevel, TokenPrimary, TokenSessionId, TokenUser,
+    GetSecurityDescriptorDacl, GetTokenInformation, LookupAccountSidW, SID_AND_ATTRIBUTES,
+    SecurityIdentification, SecurityImpersonation, SetTokenInformation, TOKEN_ADJUST_DEFAULT,
+    TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DEFAULT_DACL, TOKEN_DUPLICATE,
+    TOKEN_ELEVATION_TYPE, TOKEN_GROUPS, TOKEN_IMPERSONATE, TOKEN_LINKED_TOKEN,
+    TOKEN_MANDATORY_LABEL, TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER, TokenDefaultDacl,
+    TokenElevationType, TokenElevationTypeFull, TokenImpersonation, TokenIntegrityLevel,
+    TokenLinkedToken, TokenLogonSid, TokenOwner, TokenPrimary, TokenSessionId, TokenUser,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
 
@@ -36,7 +39,7 @@ unsafe extern "system" {
 
 use crate::box_store::CallerIdentity;
 use crate::driver::to_wide_nul;
-use crate::security::{HandleGuard, LocalMemGuard, PipeImpersonationGuard};
+use crate::security::{HandleGuard, LocalMemGuard, PipeImpersonationGuard, sddl_to_sd};
 
 const SE_GROUP_INTEGRITY: u32 = 0x0000_0020;
 const HRESULT_ERROR_ALREADY_EXISTS: i32 = 0x8007_00B7u32 as i32;
@@ -291,8 +294,77 @@ fn lookup_token_username(token: HANDLE) -> Result<String, String> {
     Ok(String::from_utf16_lossy(&name[..name_len as usize]))
 }
 
+/// If `token` is a UAC-elevated (`TokenElevationTypeFull`) administrator token,
+/// returns its linked standard-user token (same interactive logon session as
+/// Explorer, with `TokenOwner = user`, `TokenDefaultDacl` granting access to
+/// the user, and `Administrators` already deny-only).
+fn unwrap_linked_standard_token(token: HANDLE, expected_sid: &str) -> Option<HandleGuard> {
+    let mut elev_type: TOKEN_ELEVATION_TYPE = 0;
+    let mut needed: u32 = 0;
+    // SAFETY: Queries 4-byte `TokenElevationType` on valid token handle.
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenElevationType,
+            (&mut elev_type as *mut TOKEN_ELEVATION_TYPE).cast(),
+            size_of::<TOKEN_ELEVATION_TYPE>() as u32,
+            &mut needed,
+        )
+    };
+    if ok == 0 || elev_type != TokenElevationTypeFull {
+        return None;
+    }
+    let mut linked = TOKEN_LINKED_TOKEN {
+        LinkedToken: null_mut(),
+    };
+    // SAFETY: `LocalSystem` holds `SeTcbPrivilege`; queries `TokenLinkedToken`.
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenLinkedToken,
+            (&mut linked as *mut TOKEN_LINKED_TOKEN).cast(),
+            size_of::<TOKEN_LINKED_TOKEN>() as u32,
+            &mut needed,
+        )
+    };
+    if ok == 0 || linked.LinkedToken.is_null() {
+        return None;
+    }
+    let guard = HandleGuard(linked.LinkedToken);
+    let linked_sid = lookup_token_sid_string(guard.0).ok()?;
+    linked_sid
+        .eq_ignore_ascii_case(expected_sid)
+        .then_some(guard)
+}
+
+fn duplicate_as_primary(base_token: HANDLE) -> Result<HANDLE, String> {
+    let mut primary_token: HANDLE = null_mut();
+    // SAFETY: Duplicates base token as a primary token.
+    let ok = unsafe {
+        DuplicateTokenEx(
+            base_token,
+            TOKEN_ASSIGN_PRIMARY
+                | TOKEN_DUPLICATE
+                | TOKEN_QUERY
+                | TOKEN_ADJUST_DEFAULT
+                | TOKEN_ADJUST_SESSIONID,
+            null(),
+            SecurityIdentification,
+            TokenPrimary,
+            &mut primary_token,
+        )
+    };
+    if ok == 0 || primary_token.is_null() {
+        return Err(format!("DuplicateTokenEx failed: Win32 error {}", unsafe {
+            GetLastError()
+        }));
+    }
+    Ok(primary_token)
+}
+
 /// Duplicates the caller's token as a primary token, resolving the active
-/// interactive console session's token when invoked from Session 0.
+/// interactive console session's token when invoked from Session 0 and
+/// unwrapping UAC-elevated admin tokens to their linked standard user token.
 ///
 /// If no console user is logged in and `require_interactive` is `false`,
 /// falls back to `caller_token` (Session 0); if a console user *is* logged
@@ -333,28 +405,12 @@ pub(crate) fn duplicate_primary_user_token(
         }
     }
 
-    let mut primary_token: HANDLE = null_mut();
-    // SAFETY: Duplicates base token as a primary token.
-    let ok = unsafe {
-        DuplicateTokenEx(
-            base_token,
-            TOKEN_ASSIGN_PRIMARY
-                | TOKEN_DUPLICATE
-                | TOKEN_QUERY
-                | TOKEN_ADJUST_DEFAULT
-                | TOKEN_ADJUST_SESSIONID,
-            null(),
-            SecurityIdentification,
-            TokenPrimary,
-            &mut primary_token,
-        )
-    };
-    if ok == 0 || primary_token.is_null() {
-        return Err(format!("DuplicateTokenEx failed: Win32 error {}", unsafe {
-            GetLastError()
-        }));
+    if let Some(linked) = unwrap_linked_standard_token(base_token, expected_sid)
+        && let Ok(primary) = duplicate_as_primary(linked.0)
+    {
+        return Ok(primary);
     }
-    Ok(primary_token)
+    duplicate_as_primary(base_token)
 }
 
 pub(crate) fn create_low_il_restricted_token(
@@ -407,13 +463,22 @@ pub(crate) fn create_low_il_restricted_token(
         ));
     }
 
+    let _restricted_guard = HandleGuard(restricted);
+
+    // When invoked from an elevated caller (`holt install` or elevated shell),
+    // the duplicated token has `TokenOwner = BUILTIN\Administrators` and a
+    // `TokenDefaultDacl` granting access only to `Administrators` + `SYSTEM`
+    // (without the user's SID). Once `BUILTIN\Administrators` is marked
+    // deny-only, the sandboxed process is locked out of its own newly created
+    // kernel/console objects (`0xC0000142`). Reset `TokenOwner` and
+    // `TokenDefaultDacl` to the user's SID while preserving `LogonSID`.
+    reset_restricted_owner_and_default_dacl(restricted, expected_sid)?;
+
     // Set mandatory integrity level to Low (`S-1-16-4096`).
     let low_sid_str = to_wide_nul("S-1-16-4096");
     let mut low_sid: *mut c_void = null_mut();
     // SAFETY: Valid SDDL Low-IL SID string; freed via `LocalFree`.
     if unsafe { ConvertStringSidToSidW(low_sid_str.as_ptr(), &mut low_sid) } == 0 {
-        // SAFETY: Clean up created token on failure.
-        unsafe { CloseHandle(restricted) };
         return Err("ConvertStringSidToSidW(Low-IL) failed".to_string());
     }
     let _low_sid_guard = LocalMemGuard(low_sid);
@@ -435,14 +500,109 @@ pub(crate) fn create_low_il_restricted_token(
     };
     if ok == 0 {
         let err = unsafe { GetLastError() };
-        // SAFETY: Clean up created token on failure.
-        unsafe { CloseHandle(restricted) };
         return Err(format!(
             "SetTokenInformation(TokenIntegrityLevel) failed: Win32 error {err}"
         ));
     }
 
+    std::mem::forget(_restricted_guard);
     Ok(restricted)
+}
+
+fn query_token_logon_sid_string(token: HANDLE) -> Option<String> {
+    let mut needed: u32 = 0;
+    // SAFETY: Size query for `TokenLogonSid`.
+    unsafe { GetTokenInformation(token, TokenLogonSid, null_mut(), 0, &mut needed) };
+    if needed < size_of::<TOKEN_GROUPS>() as u32 {
+        return None;
+    }
+    let mut buf = vec![0u8; needed as usize];
+    // SAFETY: Buffer allocated to exact `needed` size.
+    if unsafe {
+        GetTokenInformation(
+            token,
+            TokenLogonSid,
+            buf.as_mut_ptr().cast(),
+            needed,
+            &mut needed,
+        )
+    } == 0
+    {
+        return None;
+    }
+    // SAFETY: `buf` holds a valid `TOKEN_GROUPS` structure populated by `GetTokenInformation`.
+    let groups = unsafe { &*buf.as_ptr().cast::<TOKEN_GROUPS>() };
+    if groups.GroupCount == 0 || groups.Groups[0].Sid.is_null() {
+        return None;
+    }
+    sid_ptr_to_string(groups.Groups[0].Sid).ok()
+}
+
+fn reset_restricted_owner_and_default_dacl(token: HANDLE, owner_sid: &str) -> Result<(), String> {
+    let owner_w = to_wide_nul(owner_sid);
+    let mut sid_ptr: *mut c_void = null_mut();
+    // SAFETY: Valid SDDL SID string; freed via `LocalFree`.
+    if unsafe { ConvertStringSidToSidW(owner_w.as_ptr(), &mut sid_ptr) } == 0 || sid_ptr.is_null() {
+        return Err(format!(
+            "ConvertStringSidToSidW({owner_sid}) failed: Win32 error {}",
+            unsafe { GetLastError() }
+        ));
+    }
+    let _sid_guard = LocalMemGuard(sid_ptr);
+
+    let owner = TOKEN_OWNER { Owner: sid_ptr };
+    // SAFETY: Sets `TokenOwner` on owned restricted primary token carrying `TOKEN_ADJUST_DEFAULT`.
+    if unsafe {
+        SetTokenInformation(
+            token,
+            TokenOwner,
+            (&owner as *const TOKEN_OWNER).cast(),
+            size_of::<TOKEN_OWNER>() as u32,
+        )
+    } == 0
+    {
+        return Err(format!(
+            "SetTokenInformation(TokenOwner) failed: Win32 error {}",
+            unsafe { GetLastError() }
+        ));
+    }
+
+    let logon_ace = query_token_logon_sid_string(token)
+        .map(|s| format!("(A;;GRGX;;;{s})"))
+        .unwrap_or_default();
+    let sddl = format!("D:(A;;GA;;;{owner_sid})(A;;GA;;;SY){logon_ace}");
+    let sd = sddl_to_sd(&sddl, "TokenDefaultDacl")?;
+    let mut dacl_present = 0i32;
+    let mut dacl_defaulted = 0i32;
+    let mut dacl = null_mut();
+    // SAFETY: Extracts DACL pointer owned by `sd`.
+    if unsafe { GetSecurityDescriptorDacl(sd.0, &mut dacl_present, &mut dacl, &mut dacl_defaulted) }
+        == 0
+        || dacl_present == 0
+        || dacl.is_null()
+    {
+        return Err(format!(
+            "GetSecurityDescriptorDacl(TokenDefaultDacl) failed: Win32 error {}",
+            unsafe { GetLastError() }
+        ));
+    }
+    let default_dacl = TOKEN_DEFAULT_DACL { DefaultDacl: dacl };
+    // SAFETY: `sd` (owning `dacl`) remains live until after `SetTokenInformation` copies it.
+    if unsafe {
+        SetTokenInformation(
+            token,
+            TokenDefaultDacl,
+            (&default_dacl as *const TOKEN_DEFAULT_DACL).cast(),
+            size_of::<TOKEN_DEFAULT_DACL>() as u32,
+        )
+    } == 0
+    {
+        return Err(format!(
+            "SetTokenInformation(TokenDefaultDacl) failed: Win32 error {}",
+            unsafe { GetLastError() }
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn query_token_session_id(token: HANDLE) -> Result<u32, String> {

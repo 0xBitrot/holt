@@ -421,9 +421,9 @@ pub fn check_reg_cow_isolated() -> Result<(), String> {
     {
         use std::ptr::{null, null_mut};
         use windows_sys::Win32::System::Registry::{
-            HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_ALL_ACCESS, KEY_READ, KEY_WRITE,
-            REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey, RegCreateKeyExW, RegOpenKeyExW,
-            RegQueryValueExW, RegRenameKey, RegSetValueExW,
+            HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_ALL_ACCESS, KEY_READ, KEY_WOW64_32KEY,
+            KEY_WOW64_64KEY, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
+            RegCreateKeyExW, RegOpenKeyExW, RegQueryValueExW, RegRenameKey, RegSetValueExW,
         };
 
         // Positive control: unpromoted host HKCU\Software remains readable.
@@ -522,6 +522,33 @@ pub fn check_reg_cow_isolated() -> Result<(), String> {
                     "{label} unexpected registry value: {got:?} (expected {expected:?})"
                 ));
             }
+        }
+
+        // Verify `KEY_WOW64_64KEY` / `KEY_WOW64_32KEY` host opens succeed (triggers
+        // `NtSetInformationKey(KeySetHandleTagsInformation)` in `wow64.dll`/`advapi32`).
+        let hklm_cv = to_wide_nul(r"SOFTWARE\Microsoft\Windows\CurrentVersion");
+        for (label, flag) in [
+            ("KEY_WOW64_64KEY", KEY_WOW64_64KEY),
+            ("KEY_WOW64_32KEY", KEY_WOW64_32KEY),
+        ] {
+            let mut h: HKEY = null_mut();
+            // SAFETY: Read-only open of host `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion`.
+            let rc = unsafe {
+                RegOpenKeyExW(
+                    HKEY_LOCAL_MACHINE,
+                    hklm_cv.as_ptr(),
+                    0,
+                    KEY_READ | flag,
+                    &mut h,
+                )
+            };
+            if rc != 0 {
+                return Err(format!(
+                    "RegOpenKeyExW(HKLM\\...\\CurrentVersion, {label}) failed: Win32 error {rc}"
+                ));
+            }
+            // SAFETY: Closes valid handle returned by `RegOpenKeyExW`.
+            unsafe { RegCloseKey(h) };
         }
 
         // Verify `RegRenameKey` on denied host persistence keys cannot rename into/out of `Run`.

@@ -67,6 +67,11 @@ pub fn build_sandbox_environment(
         ("LOCALAPPDATA", format!(r"{profile}\AppData\Local")),
         ("TEMP", box_temp_dir.to_string()),
         ("TMP", box_temp_dir.to_string()),
+        // Sandboxed processes run under a Low-IL restricted token and can never
+        // elevate via UAC; RunAsInvoker lets CreateProcess launch child
+        // installers/helpers with requireAdministrator manifests directly in
+        // the same sandbox instead of failing with ERROR_ELEVATION_REQUIRED.
+        ("__COMPAT_LAYER", "RunAsInvoker".to_string()),
     ];
     if let Some((drive, path)) = split_drive(profile) {
         overrides.push(("HOMEDRIVE", drive.to_string()));
@@ -148,6 +153,7 @@ mod tests {
             r"HOMEPATH=\Users\alice.CORP",
             r"TEMP=C:\HoltBoxes\00ff\Temp",
             r"TMP=C:\HoltBoxes\00ff\Temp",
+            "__COMPAT_LAYER=RunAsInvoker",
             "USERNAME=Alice",
             r"USERPROFILE=C:\Users\alice.CORP",
             // Machine-wide variables keep the broker's value and spelling.

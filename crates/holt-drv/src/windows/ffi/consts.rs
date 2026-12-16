@@ -55,6 +55,10 @@ pub const REG_NT_PRE_CREATE_KEY_EX: usize = 26;
 pub const REG_NT_PRE_OPEN_KEY_EX: usize = 28;
 pub const REG_NT_CALLBACK_OBJECT_CONTEXT_CLEANUP: usize = 40;
 
+/// `KEY_SET_INFORMATION_CLASS::KeySetHandleTagsInformation`: per-handle 16-bit
+/// tag set by `wow64.dll` and `RegOpenKeyExW(KEY_WOW64_*)` without mutating any hive.
+pub const KEY_SET_HANDLE_TAGS_INFORMATION: u32 = 5;
+
 pub const KEY_ALL_ACCESS: u32 = 0x000F_003F;
 pub const KEY_WRITE_MASK: u32 = 0x0000_0002 // KEY_SET_VALUE
     | 0x0000_0004 // KEY_CREATE_SUB_KEY
