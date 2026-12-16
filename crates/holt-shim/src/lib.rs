@@ -81,6 +81,80 @@ pub fn is_runas_verb_ansi(verb: &[u8]) -> bool {
     verb.eq_ignore_ascii_case(b"runas")
 }
 
+/// If `name` starts with the Win32 `Global\` object namespace prefix (ASCII
+/// case-insensitive), returns a new NUL-terminated UTF-16 buffer with `Local\`
+/// substituted so Low-IL installer processes without `SeCreateGlobalPrivilege`
+/// (e.g. FreeArc `cls-magic2` / `cls-srep` / `cls-lolz`) share named sections
+/// and events inside the interactive session namespace instead of failing with
+/// `ERROR_ACCESS_DENIED`.
+pub fn rewrite_global_to_local_wide(name: &[u16]) -> Option<Vec<u16>> {
+    const GLOBAL_PREFIX: [u8; 7] = *b"global\\";
+    const LOCAL_PREFIX: [u16; 6] = [
+        b'L' as u16,
+        b'o' as u16,
+        b'c' as u16,
+        b'a' as u16,
+        b'l' as u16,
+        b'\\' as u16,
+    ];
+    if name.len() <= GLOBAL_PREFIX.len() {
+        return None;
+    }
+    let matches = name[..GLOBAL_PREFIX.len()]
+        .iter()
+        .zip(GLOBAL_PREFIX.iter())
+        .all(|(&u, &b)| u <= 0x7F && (u as u8).eq_ignore_ascii_case(&b));
+    if !matches {
+        return None;
+    }
+    let rest = &name[GLOBAL_PREFIX.len()..];
+    let mut out = Vec::with_capacity(LOCAL_PREFIX.len() + rest.len() + 1);
+    out.extend_from_slice(&LOCAL_PREFIX);
+    out.extend_from_slice(rest);
+    out.push(0);
+    Some(out)
+}
+
+/// Parses two ASCII whitespace-separated positive decimal handle values from
+/// the `rundll32.exe` `InjectChildW` command line (e.g. `"412 416"`).
+pub fn parse_two_decimal_handles_wide(cmdline: &[u16]) -> Option<(usize, usize)> {
+    let mut i = 0usize;
+    let skip_ws = |idx: &mut usize| {
+        while *idx < cmdline.len() && matches!(cmdline[*idx], 0x20 | 0x09 | 0x0D | 0x0A) {
+            *idx += 1;
+        }
+    };
+    let parse_num = |idx: &mut usize| -> Option<usize> {
+        let start = *idx;
+        let mut val = 0usize;
+        while *idx < cmdline.len() {
+            let c = cmdline[*idx];
+            if (b'0' as u16..=b'9' as u16).contains(&c) {
+                val = val
+                    .checked_mul(10)?
+                    .checked_add((c - b'0' as u16) as usize)?;
+                *idx += 1;
+            } else {
+                break;
+            }
+        }
+        if *idx == start || val == 0 {
+            None
+        } else {
+            Some(val)
+        }
+    };
+    skip_ws(&mut i);
+    let h1 = parse_num(&mut i)?;
+    skip_ws(&mut i);
+    let h2 = parse_num(&mut i)?;
+    skip_ws(&mut i);
+    if i != cmdline.len() {
+        return None;
+    }
+    Some((h1, h2))
+}
+
 /// Decodes a prefix of position-independent x86/x64 function prologue
 /// instructions covering at least `min_bytes`. Returns `None` if an unknown,
 /// branch, or RIP-relative instruction is encountered before `min_bytes`.
@@ -256,6 +330,32 @@ mod tests {
         let open_w: Vec<u16> = "open".encode_utf16().collect();
         assert!(is_runas_verb_wide(&runas_w));
         assert!(!is_runas_verb_wide(&open_w));
+
+        let g: Vec<u16> = r"Global\cls-magic2-read".encode_utf16().collect();
+        let rewritten = rewrite_global_to_local_wide(&g).unwrap();
+        assert_eq!(
+            String::from_utf16_lossy(&rewritten[..rewritten.len() - 1]),
+            r"Local\cls-magic2-read"
+        );
+        let g_lower: Vec<u16> = r"GLOBAL\ev1".encode_utf16().collect();
+        let rewritten2 = rewrite_global_to_local_wide(&g_lower).unwrap();
+        assert_eq!(
+            String::from_utf16_lossy(&rewritten2[..rewritten2.len() - 1]),
+            r"Local\ev1"
+        );
+        let local: Vec<u16> = r"Local\foo".encode_utf16().collect();
+        assert!(rewrite_global_to_local_wide(&local).is_none());
+        let bare: Vec<u16> = r"Global\".encode_utf16().collect();
+        assert!(rewrite_global_to_local_wide(&bare).is_none());
+
+        let cmd_ok: Vec<u16> = "  412   416  ".encode_utf16().collect();
+        assert_eq!(parse_two_decimal_handles_wide(&cmd_ok), Some((412, 416)));
+        let cmd_zero: Vec<u16> = "0 416".encode_utf16().collect();
+        assert_eq!(parse_two_decimal_handles_wide(&cmd_zero), None);
+        let cmd_extra: Vec<u16> = "412 416 999".encode_utf16().collect();
+        assert_eq!(parse_two_decimal_handles_wide(&cmd_extra), None);
+        let cmd_bad: Vec<u16> = "abc 416".encode_utf16().collect();
+        assert_eq!(parse_two_decimal_handles_wide(&cmd_bad), None);
     }
 
     #[test]
@@ -298,6 +398,25 @@ mod tests {
         assert_eq!(
             decode_prologue_len(&[0x68, 0xD0, 0x00, 0x00, 0x00, 0xB8], 5, false),
             Some(5)
+        );
+        // Real Windows 11 x64 kernelbase named-object exports:
+        // CreateFileMappingNumaW / CreateEventExW / CreateMutexExW / CreateSemaphoreExW:
+        // `48 89 5C 24 08` (mov [rsp+8], rbx -> 5 bytes)
+        assert_eq!(
+            decode_prologue_len(&[0x48, 0x89, 0x5C, 0x24, 0x08, 0x57], 5, true),
+            Some(5)
+        );
+        // OpenFileMappingW / OpenEventW / OpenMutexW:
+        // `48 8B C4` (3), `55` (1), `53` (1) -> 5 bytes
+        assert_eq!(
+            decode_prologue_len(&[0x48, 0x8B, 0xC4, 0x55, 0x53, 0x56], 5, true),
+            Some(5)
+        );
+        // OpenSemaphoreW:
+        // `4C 8B DC` (3), `49 89 5B 08` (4) -> 7 bytes
+        assert_eq!(
+            decode_prologue_len(&[0x4C, 0x8B, 0xDC, 0x49, 0x89, 0x5B, 0x08, 0x57], 5, true),
+            Some(7)
         );
     }
 }

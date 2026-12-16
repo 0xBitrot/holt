@@ -6,8 +6,12 @@
 //!   attempts remain confined inside the same Low-IL sandbox instead of failing
 //!   with `ERROR_ACCESS_DENIED (5)`.
 //! - `CreateProcessInternalW` child-process shim propagation (e.g., Inno Setup
-//!   `SetupLdr` -> `setup.tmp`), matching child bitness (`holt_shim32.dll` /
-//!   `holt_shim.dll`).
+//!   `SetupLdr` -> `setup.tmp` -> 64-bit unpackers like `cls-magic2_x64.exe`),
+//!   matching child bitness across 32->32, 64->64, 64->32, and 32->64.
+//! - Named-object `Global\` -> `Local\` namespace rewriting (FileMapping, Event,
+//!   Mutex, Semaphore) so Low-IL multi-process unpackers without
+//!   `SeCreateGlobalPrivilege` share IPC inside the session namespace instead of
+//!   failing with `ERROR_ACCESS_DENIED (5)`.
 //! - Opt-in Service Control Manager IAT stubbing (`HOLT_SHIM_SCM=1`), still
 //!   unconditionally denying kernel/filesystem driver service registrations.
 
@@ -16,29 +20,46 @@ use core::mem::size_of;
 use core::ptr::{null, null_mut};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-#[cfg(target_arch = "x86_64")]
-use windows_sys::Win32::Foundation::CloseHandle;
 use windows_sys::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, GetLastError, HANDLE, HMODULE, SetLastError,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, GetLastError, HANDLE, HMODULE,
+    SetLastError,
 };
+#[cfg(target_arch = "x86")]
+use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle};
 use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
 use windows_sys::Win32::System::Environment::GetEnvironmentVariableW;
+#[cfg(target_arch = "x86_64")]
+use windows_sys::Win32::System::LibraryLoader::{
+    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_PIN, GetModuleHandleExW,
+};
 use windows_sys::Win32::System::LibraryLoader::{
     GetModuleFileNameW, GetModuleHandleW, GetProcAddress,
 };
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAllocEx, VirtualProtect,
 };
+#[cfg(target_arch = "x86")]
 use windows_sys::Win32::System::Threading::{
-    CREATE_SUSPENDED, IsWow64Process, PROCESS_INFORMATION, QueueUserAPC, ResumeThread,
+    CREATE_NO_WINDOW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
+    GetCurrentProcess, InitializeProcThreadAttributeList, STARTUPINFOEXW,
+    UpdateProcThreadAttribute, WaitForSingleObject,
+};
+use windows_sys::Win32::System::Threading::{
+    CREATE_SUSPENDED, IsWow64Process, PROCESS_INFORMATION, ResumeThread,
 };
 use windows_sys::Win32::UI::Shell::{SHELLEXECUTEINFOA, SHELLEXECUTEINFOW};
 
 use crate::detour::install_detour;
+#[cfg(target_arch = "x86_64")]
+use crate::parse_two_decimal_handles_wide;
 use crate::{
     SYNTHETIC_SCM_HANDLE, SYNTHETIC_SVC_HANDLE, is_administrators_sid_bytes,
     is_driver_service_type, is_runas_verb_ansi, is_runas_verb_wide, is_scm_import_dll,
+    rewrite_global_to_local_wide,
 };
+
+#[cfg(target_arch = "x86")]
+const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: usize = 0x0002_0002;
 
 const DLL_PROCESS_ATTACH: u32 = 1;
 const DLL_PROCESS_DETACH: u32 = 0;
@@ -67,6 +88,14 @@ static ORIG_CREATE_DIRECTORY_A: AtomicUsize = AtomicUsize::new(0);
 static ORIG_CREATE_FILE_W: AtomicUsize = AtomicUsize::new(0);
 static ORIG_SHELL_EXECUTE_EX_W: AtomicUsize = AtomicUsize::new(0);
 static ORIG_SHELL_EXECUTE_EX_A: AtomicUsize = AtomicUsize::new(0);
+static ORIG_CREATE_FILE_MAPPING_NUMA_W: AtomicUsize = AtomicUsize::new(0);
+static ORIG_OPEN_FILE_MAPPING_W: AtomicUsize = AtomicUsize::new(0);
+static ORIG_CREATE_EVENT_EX_W: AtomicUsize = AtomicUsize::new(0);
+static ORIG_OPEN_EVENT_W: AtomicUsize = AtomicUsize::new(0);
+static ORIG_CREATE_MUTEX_EX_W: AtomicUsize = AtomicUsize::new(0);
+static ORIG_OPEN_MUTEX_W: AtomicUsize = AtomicUsize::new(0);
+static ORIG_CREATE_SEMAPHORE_EX_W: AtomicUsize = AtomicUsize::new(0);
+static ORIG_OPEN_SEMAPHORE_W: AtomicUsize = AtomicUsize::new(0);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -87,6 +116,20 @@ type CreateFileWFn = unsafe extern "system" fn(
     u32,
     HANDLE,
 ) -> HANDLE;
+type CreateFileMappingNumaWFn = unsafe extern "system" fn(
+    HANDLE,
+    *const SecurityAttributes,
+    u32,
+    u32,
+    u32,
+    *const u16,
+    u32,
+) -> HANDLE;
+type OpenNamedObjectWFn = unsafe extern "system" fn(u32, i32, *const u16) -> HANDLE;
+type CreateEventOrMutexExWFn =
+    unsafe extern "system" fn(*const SecurityAttributes, *const u16, u32, u32) -> HANDLE;
+type CreateSemaphoreExWFn =
+    unsafe extern "system" fn(*const SecurityAttributes, i32, i32, *const u16, u32, u32) -> HANDLE;
 
 const OPEN_VERB_W: [u16; 5] = [b'o' as u16, b'p' as u16, b'e' as u16, b'n' as u16, 0];
 const OPEN_VERB_A: [u8; 5] = *b"open\0";
@@ -292,6 +335,54 @@ unsafe fn install_core_hooks() {
                 c"CreateFileW".as_ptr().cast::<u8>(),
                 hook_create_file_w as *const () as usize,
                 &ORIG_CREATE_FILE_W,
+            );
+            install_export_hook(
+                kb,
+                c"CreateFileMappingNumaW".as_ptr().cast::<u8>(),
+                hook_create_file_mapping_numa_w as *const () as usize,
+                &ORIG_CREATE_FILE_MAPPING_NUMA_W,
+            );
+            install_export_hook(
+                kb,
+                c"OpenFileMappingW".as_ptr().cast::<u8>(),
+                hook_open_file_mapping_w as *const () as usize,
+                &ORIG_OPEN_FILE_MAPPING_W,
+            );
+            install_export_hook(
+                kb,
+                c"CreateEventExW".as_ptr().cast::<u8>(),
+                hook_create_event_ex_w as *const () as usize,
+                &ORIG_CREATE_EVENT_EX_W,
+            );
+            install_export_hook(
+                kb,
+                c"OpenEventW".as_ptr().cast::<u8>(),
+                hook_open_event_w as *const () as usize,
+                &ORIG_OPEN_EVENT_W,
+            );
+            install_export_hook(
+                kb,
+                c"CreateMutexExW".as_ptr().cast::<u8>(),
+                hook_create_mutex_ex_w as *const () as usize,
+                &ORIG_CREATE_MUTEX_EX_W,
+            );
+            install_export_hook(
+                kb,
+                c"OpenMutexW".as_ptr().cast::<u8>(),
+                hook_open_mutex_w as *const () as usize,
+                &ORIG_OPEN_MUTEX_W,
+            );
+            install_export_hook(
+                kb,
+                c"CreateSemaphoreExW".as_ptr().cast::<u8>(),
+                hook_create_semaphore_ex_w as *const () as usize,
+                &ORIG_CREATE_SEMAPHORE_EX_W,
+            );
+            install_export_hook(
+                kb,
+                c"OpenSemaphoreW".as_ptr().cast::<u8>(),
+                hook_open_semaphore_w as *const () as usize,
+                &ORIG_OPEN_SEMAPHORE_W,
             );
         }
     }
@@ -663,6 +754,413 @@ unsafe extern "system" fn hook_create_file_w(
     }
 }
 
+unsafe fn maybe_rewrite_global_name(ptr: *const u16) -> Option<Vec<u16>> {
+    if ptr.is_null() {
+        return None;
+    }
+    let mut len = 0usize;
+    while len < 1024 && unsafe { *ptr.add(len) } != 0 {
+        len += 1;
+    }
+    if len == 0 || len == 1024 {
+        return None;
+    }
+    let slice = unsafe { core::slice::from_raw_parts(ptr, len) };
+    rewrite_global_to_local_wide(slice)
+}
+
+unsafe fn strip_sa(
+    sa: *const SecurityAttributes,
+    stripped: &mut SecurityAttributes,
+) -> *const SecurityAttributes {
+    if !sa.is_null() && unsafe { !(*sa).lp_security_descriptor.is_null() } {
+        *stripped = unsafe { *sa };
+        stripped.lp_security_descriptor = null_mut();
+        stripped as *const SecurityAttributes
+    } else {
+        sa
+    }
+}
+
+unsafe extern "system" fn hook_create_file_mapping_numa_w(
+    file: HANDLE,
+    sa: *const SecurityAttributes,
+    protect: u32,
+    max_high: u32,
+    max_low: u32,
+    name: *const u16,
+    preferred_node: u32,
+) -> HANDLE {
+    let orig = ORIG_CREATE_FILE_MAPPING_NUMA_W.load(Ordering::Acquire);
+    if orig == 0 {
+        return null_mut();
+    }
+    let f: CreateFileMappingNumaWFn = unsafe { core::mem::transmute(orig) };
+    let mut stripped = SecurityAttributes {
+        n_length: 0,
+        lp_security_descriptor: null_mut(),
+        b_inherit_handle: 0,
+    };
+    let effective_sa = unsafe { strip_sa(sa, &mut stripped) };
+    // Try original name first so real readable Windows system `Global\` objects
+    // (e.g. `Global\__ComCatalogCache__`, RestartManager/RPC globals) are never shadowed.
+    let res = unsafe {
+        f(
+            file,
+            effective_sa,
+            protect,
+            max_high,
+            max_low,
+            name,
+            preferred_node,
+        )
+    };
+    if !res.is_null() {
+        return res;
+    }
+    let first_err = unsafe { GetLastError() };
+    if first_err == ERROR_ACCESS_DENIED
+        && let Some(rewritten) = unsafe { maybe_rewrite_global_name(name) }
+    {
+        let retry = unsafe {
+            f(
+                file,
+                effective_sa,
+                protect,
+                max_high,
+                max_low,
+                rewritten.as_ptr(),
+                preferred_node,
+            )
+        };
+        let retry_err = unsafe { GetLastError() };
+        drop(rewritten);
+        unsafe { SetLastError(retry_err) };
+        return retry;
+    }
+    unsafe { SetLastError(first_err) };
+    res
+}
+
+unsafe fn call_open_named_object_hook(
+    orig_slot: &AtomicUsize,
+    desired_access: u32,
+    inherit_handle: i32,
+    name: *const u16,
+) -> HANDLE {
+    let orig = orig_slot.load(Ordering::Acquire);
+    if orig == 0 {
+        return null_mut();
+    }
+    let f: OpenNamedObjectWFn = unsafe { core::mem::transmute(orig) };
+    let res = unsafe { f(desired_access, inherit_handle, name) };
+    if !res.is_null() {
+        return res;
+    }
+    let first_err = unsafe { GetLastError() };
+    if (first_err == ERROR_FILE_NOT_FOUND || first_err == ERROR_ACCESS_DENIED)
+        && let Some(rewritten) = unsafe { maybe_rewrite_global_name(name) }
+    {
+        let retry = unsafe { f(desired_access, inherit_handle, rewritten.as_ptr()) };
+        let retry_err = unsafe { GetLastError() };
+        drop(rewritten);
+        unsafe { SetLastError(retry_err) };
+        return retry;
+    }
+    unsafe { SetLastError(first_err) };
+    res
+}
+
+unsafe extern "system" fn hook_open_file_mapping_w(
+    desired_access: u32,
+    inherit_handle: i32,
+    name: *const u16,
+) -> HANDLE {
+    unsafe {
+        call_open_named_object_hook(
+            &ORIG_OPEN_FILE_MAPPING_W,
+            desired_access,
+            inherit_handle,
+            name,
+        )
+    }
+}
+
+unsafe fn call_create_event_or_mutex_ex_hook(
+    orig_slot: &AtomicUsize,
+    sa: *const SecurityAttributes,
+    name: *const u16,
+    flags: u32,
+    desired_access: u32,
+) -> HANDLE {
+    let orig = orig_slot.load(Ordering::Acquire);
+    if orig == 0 {
+        return null_mut();
+    }
+    let f: CreateEventOrMutexExWFn = unsafe { core::mem::transmute(orig) };
+    let mut stripped = SecurityAttributes {
+        n_length: 0,
+        lp_security_descriptor: null_mut(),
+        b_inherit_handle: 0,
+    };
+    let effective_sa = unsafe { strip_sa(sa, &mut stripped) };
+    let res = unsafe { f(effective_sa, name, flags, desired_access) };
+    if !res.is_null() {
+        return res;
+    }
+    let first_err = unsafe { GetLastError() };
+    if first_err == ERROR_ACCESS_DENIED
+        && let Some(rewritten) = unsafe { maybe_rewrite_global_name(name) }
+    {
+        let retry = unsafe { f(effective_sa, rewritten.as_ptr(), flags, desired_access) };
+        let retry_err = unsafe { GetLastError() };
+        drop(rewritten);
+        unsafe { SetLastError(retry_err) };
+        return retry;
+    }
+    unsafe { SetLastError(first_err) };
+    res
+}
+
+unsafe extern "system" fn hook_create_event_ex_w(
+    sa: *const SecurityAttributes,
+    name: *const u16,
+    flags: u32,
+    desired_access: u32,
+) -> HANDLE {
+    unsafe {
+        call_create_event_or_mutex_ex_hook(&ORIG_CREATE_EVENT_EX_W, sa, name, flags, desired_access)
+    }
+}
+
+unsafe extern "system" fn hook_open_event_w(
+    desired_access: u32,
+    inherit_handle: i32,
+    name: *const u16,
+) -> HANDLE {
+    unsafe { call_open_named_object_hook(&ORIG_OPEN_EVENT_W, desired_access, inherit_handle, name) }
+}
+
+unsafe extern "system" fn hook_create_mutex_ex_w(
+    sa: *const SecurityAttributes,
+    name: *const u16,
+    flags: u32,
+    desired_access: u32,
+) -> HANDLE {
+    unsafe {
+        call_create_event_or_mutex_ex_hook(&ORIG_CREATE_MUTEX_EX_W, sa, name, flags, desired_access)
+    }
+}
+
+unsafe extern "system" fn hook_open_mutex_w(
+    desired_access: u32,
+    inherit_handle: i32,
+    name: *const u16,
+) -> HANDLE {
+    unsafe { call_open_named_object_hook(&ORIG_OPEN_MUTEX_W, desired_access, inherit_handle, name) }
+}
+
+unsafe extern "system" fn hook_create_semaphore_ex_w(
+    sa: *const SecurityAttributes,
+    initial_count: i32,
+    max_count: i32,
+    name: *const u16,
+    flags: u32,
+    desired_access: u32,
+) -> HANDLE {
+    let orig = ORIG_CREATE_SEMAPHORE_EX_W.load(Ordering::Acquire);
+    if orig == 0 {
+        return null_mut();
+    }
+    let f: CreateSemaphoreExWFn = unsafe { core::mem::transmute(orig) };
+    let mut stripped = SecurityAttributes {
+        n_length: 0,
+        lp_security_descriptor: null_mut(),
+        b_inherit_handle: 0,
+    };
+    let effective_sa = unsafe { strip_sa(sa, &mut stripped) };
+    let res = unsafe {
+        f(
+            effective_sa,
+            initial_count,
+            max_count,
+            name,
+            flags,
+            desired_access,
+        )
+    };
+    if !res.is_null() {
+        return res;
+    }
+    let first_err = unsafe { GetLastError() };
+    if first_err == ERROR_ACCESS_DENIED
+        && let Some(rewritten) = unsafe { maybe_rewrite_global_name(name) }
+    {
+        let retry = unsafe {
+            f(
+                effective_sa,
+                initial_count,
+                max_count,
+                rewritten.as_ptr(),
+                flags,
+                desired_access,
+            )
+        };
+        let retry_err = unsafe { GetLastError() };
+        drop(rewritten);
+        unsafe { SetLastError(retry_err) };
+        return retry;
+    }
+    unsafe { SetLastError(first_err) };
+    res
+}
+
+unsafe extern "system" fn hook_open_semaphore_w(
+    desired_access: u32,
+    inherit_handle: i32,
+    name: *const u16,
+) -> HANDLE {
+    unsafe {
+        call_open_named_object_hook(&ORIG_OPEN_SEMAPHORE_W, desired_access, inherit_handle, name)
+    }
+}
+
+/// Queues `LoadLibraryW(dll_w_nul)` as an APC on a suspended child process of
+/// the same architecture (32->32 or 64->64) using `ntdll!NtQueueApcThread`
+/// directly so the caller's thread activation context (`rundll32.exe` or a
+/// ComCtl32 v6 GUI installer) is never smuggled across address spaces.
+unsafe fn inject_same_bitness_dll(child_process: HANDLE, child_thread: HANDLE, dll_w_nul: &[u16]) {
+    const K32_W: [u16; 13] = [
+        b'k' as u16,
+        b'e' as u16,
+        b'r' as u16,
+        b'n' as u16,
+        b'e' as u16,
+        b'l' as u16,
+        b'3' as u16,
+        b'2' as u16,
+        b'.' as u16,
+        b'd' as u16,
+        b'l' as u16,
+        b'l' as u16,
+        0,
+    ];
+    const NTDLL_W: [u16; 10] = [
+        b'n' as u16,
+        b't' as u16,
+        b'd' as u16,
+        b'l' as u16,
+        b'l' as u16,
+        b'.' as u16,
+        b'd' as u16,
+        b'l' as u16,
+        b'l' as u16,
+        0,
+    ];
+    let k32 = unsafe { GetModuleHandleW(K32_W.as_ptr()) };
+    let ntdll = unsafe { GetModuleHandleW(NTDLL_W.as_ptr()) };
+    if k32.is_null() || ntdll.is_null() {
+        return;
+    }
+    let Some(load_lib) = (unsafe { GetProcAddress(k32, c"LoadLibraryW".as_ptr().cast::<u8>()) })
+    else {
+        return;
+    };
+    let Some(p_nt_queue) =
+        (unsafe { GetProcAddress(ntdll, c"NtQueueApcThread".as_ptr().cast::<u8>()) })
+    else {
+        return;
+    };
+    type NtQueueApcThreadFn = unsafe extern "system" fn(HANDLE, usize, usize, usize, usize) -> i32;
+    let nt_queue: NtQueueApcThreadFn = unsafe { core::mem::transmute(p_nt_queue) };
+
+    let byte_len = core::mem::size_of_val(dll_w_nul);
+    let remote = unsafe {
+        VirtualAllocEx(
+            child_process,
+            null(),
+            byte_len,
+            MEM_COMMIT | MEM_RESERVE,
+            PAGE_READWRITE,
+        )
+    };
+    if remote.is_null() {
+        return;
+    }
+    let mut written = 0usize;
+    if unsafe {
+        WriteProcessMemory(
+            child_process,
+            remote,
+            dll_w_nul.as_ptr().cast(),
+            byte_len,
+            &mut written,
+        )
+    } == 0
+        || written != byte_len
+    {
+        return;
+    }
+    unsafe {
+        let _ = nt_queue(child_thread, load_lib as usize, remote as usize, 0, 0);
+    }
+}
+
+/// Exported `rundll32.exe` entrypoint invoked by 32-bit `holt_shim32.dll` via
+/// `C:\Windows\Sysnative\rundll32.exe "<dir>\holt_shim.dll",InjectChild <hProc> <hThread>`
+/// to queue 64-bit `holt_shim.dll` into a suspended 64-bit child process
+/// (e.g. FreeArc `cls-magic2_x64.exe` spawned by 32-bit `setup.tmp`).
+///
+/// # Safety
+/// Invoked by `rundll32.exe` with inherited handles to a suspended 64-bit child
+/// process inside the same Holt sandbox.
+#[cfg(target_arch = "x86_64")]
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn InjectChildW(
+    _hwnd: HANDLE,
+    _hinst: HANDLE,
+    cmdline: *const u16,
+    _nshow: i32,
+) {
+    // Pin our DLL so `rundll32.exe`'s subsequent `FreeLibrary` cannot unmap
+    // hooked `kernelbase` targets before `ExitProcess(0)` runs.
+    let mut pinned: HMODULE = null_mut();
+    unsafe {
+        let _ = GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+            InjectChildW as *const () as *const u16,
+            &mut pinned,
+        );
+    }
+    if cmdline.is_null() {
+        return;
+    }
+    let mut cmd_len = 0usize;
+    while cmd_len < 128 && unsafe { *cmdline.add(cmd_len) } != 0 {
+        cmd_len += 1;
+    }
+    if cmd_len == 0 || cmd_len == 128 {
+        return;
+    }
+    let cmd_slice = unsafe { core::slice::from_raw_parts(cmdline, cmd_len) };
+    let Some((h_proc, h_thread)) = parse_two_decimal_handles_wide(cmd_slice) else {
+        return;
+    };
+    let our_mod = OUR_MODULE.load(Ordering::Acquire) as HMODULE;
+    if our_mod.is_null() {
+        return;
+    }
+    let mut path_buf = [0u16; 520];
+    let len = unsafe { GetModuleFileNameW(our_mod, path_buf.as_mut_ptr(), 500) } as usize;
+    if len == 0 || len >= 500 {
+        return;
+    }
+    path_buf[len] = 0;
+    unsafe {
+        inject_same_bitness_dll(h_proc as HANDLE, h_thread as HANDLE, &path_buf[..=len]);
+    }
+}
+
 /// Propagates `holt_shim32.dll` (WoW64 child) or `holt_shim.dll` (x64 child)
 /// into a suspended child process spawned during `holt install`.
 unsafe fn inject_child_shim(child_process: HANDLE, child_thread: HANDLE) {
@@ -700,70 +1198,172 @@ unsafe fn inject_child_shim(child_process: HANDLE, child_thread: HANDLE) {
     }
     let total_units = dir_len + file_name.len() + 1;
     path_buf[total_units - 1] = 0;
-    let byte_len = total_units * size_of::<u16>();
 
     let same_bitness = cfg!(target_arch = "x86") == child_is_x86;
     if same_bitness {
-        const K32_W: [u16; 13] = [
-            b'k' as u16,
-            b'e' as u16,
-            b'r' as u16,
-            b'n' as u16,
-            b'e' as u16,
-            b'l' as u16,
-            b'3' as u16,
-            b'2' as u16,
-            b'.' as u16,
-            b'd' as u16,
-            b'l' as u16,
-            b'l' as u16,
-            0,
-        ];
-        let k32 = unsafe { GetModuleHandleW(K32_W.as_ptr()) };
-        if k32.is_null() {
-            return;
-        }
-        let Some(load_lib) =
-            (unsafe { GetProcAddress(k32, c"LoadLibraryW".as_ptr().cast::<u8>()) })
-        else {
-            return;
-        };
-        let remote = unsafe {
-            VirtualAllocEx(
-                child_process,
-                null(),
-                byte_len,
-                MEM_COMMIT | MEM_RESERVE,
-                PAGE_READWRITE,
-            )
-        };
-        if remote.is_null() {
-            return;
-        }
-        let mut written = 0usize;
-        if unsafe {
-            WriteProcessMemory(
-                child_process,
-                remote,
-                path_buf.as_ptr().cast(),
-                byte_len,
-                &mut written,
-            )
-        } == 0
-            || written != byte_len
-        {
-            return;
-        }
-        let apc_fn: unsafe extern "system" fn(usize) = unsafe { core::mem::transmute(load_lib) };
-        unsafe {
-            let _ = QueueUserAPC(Some(apc_fn), child_thread, remote as usize);
-        }
+        unsafe { inject_same_bitness_dll(child_process, child_thread, &path_buf[..total_units]) };
     } else {
         // 64-bit installer spawning a 32-bit WoW64 child: queue via `RtlQueueApcWow64Thread`.
         #[cfg(target_arch = "x86_64")]
         if child_is_x86 {
             unsafe { inject_wow64_from_x64(child_process, child_thread, &path_buf[..total_units]) };
         }
+        // 32-bit WoW64 installer spawning a 64-bit child (e.g. `cls-magic2_x64.exe`):
+        // bridge via 64-bit `Sysnative\rundll32.exe "<dll64>",InjectChild <hProc> <hThread>`.
+        #[cfg(target_arch = "x86")]
+        if !child_is_x86 {
+            unsafe { inject_x64_from_x86(child_process, child_thread, &path_buf[..total_units]) };
+        }
+    }
+}
+
+#[cfg(target_arch = "x86")]
+unsafe fn inject_x64_from_x86(child_process: HANDLE, child_thread: HANDLE, dll64_w_nul: &[u16]) {
+    let cur = unsafe { GetCurrentProcess() };
+    let mut self_wow64: i32 = 0;
+    if unsafe { IsWow64Process(cur, &mut self_wow64) } == 0 || self_wow64 == 0 {
+        return;
+    }
+    let orig = ORIG_CREATE_PROCESS_INTERNAL_W.load(Ordering::Acquire);
+    if orig == 0 {
+        return;
+    }
+    let create_proc: CreateProcessInternalWFn = unsafe { core::mem::transmute(orig) };
+
+    let mut inh_proc: HANDLE = null_mut();
+    if unsafe {
+        DuplicateHandle(
+            cur,
+            child_process,
+            cur,
+            &mut inh_proc,
+            0,
+            1,
+            DUPLICATE_SAME_ACCESS,
+        )
+    } == 0
+        || inh_proc.is_null()
+    {
+        return;
+    }
+    let mut inh_thread: HANDLE = null_mut();
+    if unsafe {
+        DuplicateHandle(
+            cur,
+            child_thread,
+            cur,
+            &mut inh_thread,
+            0,
+            1,
+            DUPLICATE_SAME_ACCESS,
+        )
+    } == 0
+        || inh_thread.is_null()
+    {
+        unsafe { CloseHandle(inh_proc) };
+        return;
+    }
+
+    let mut attr_size: usize = 0;
+    unsafe { InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut attr_size) };
+    let mut attr_buf = vec![0u8; attr_size.max(64)];
+    let attr_list = attr_buf.as_mut_ptr().cast();
+    if unsafe { InitializeProcThreadAttributeList(attr_list, 1, 0, &mut attr_size) } == 0 {
+        unsafe {
+            CloseHandle(inh_thread);
+            CloseHandle(inh_proc);
+        }
+        return;
+    }
+
+    let mut handles = [inh_proc, inh_thread];
+    let updated = unsafe {
+        UpdateProcThreadAttribute(
+            attr_list,
+            0,
+            PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+            handles.as_mut_ptr().cast(),
+            core::mem::size_of_val(&handles),
+            null_mut(),
+            null_mut(),
+        )
+    };
+    if updated != 0 {
+        const SYSROOT_ENV: [u16; 11] = [
+            b'S' as u16,
+            b'y' as u16,
+            b's' as u16,
+            b't' as u16,
+            b'e' as u16,
+            b'm' as u16,
+            b'R' as u16,
+            b'o' as u16,
+            b'o' as u16,
+            b't' as u16,
+            0,
+        ];
+        let mut sysroot_buf = [0u16; 260];
+        let sr_len = unsafe {
+            GetEnvironmentVariableW(
+                SYSROOT_ENV.as_ptr(),
+                sysroot_buf.as_mut_ptr(),
+                sysroot_buf.len() as u32,
+            )
+        } as usize;
+        let sysroot = if sr_len > 0 && sr_len < sysroot_buf.len() {
+            String::from_utf16_lossy(&sysroot_buf[..sr_len])
+        } else {
+            r"C:\Windows".to_string()
+        };
+        let rundll = format!(r"{sysroot}\Sysnative\rundll32.exe");
+        let dll64_no_nul = dll64_w_nul.strip_suffix(&[0]).unwrap_or(dll64_w_nul);
+        let dll64 = String::from_utf16_lossy(dll64_no_nul);
+        let cmd = format!(
+            "\"{rundll}\" \"{dll64}\",InjectChild {} {}",
+            inh_proc as usize, inh_thread as usize
+        );
+
+        let app_w: Vec<u16> = rundll.encode_utf16().chain(core::iter::once(0)).collect();
+        let mut cmd_w: Vec<u16> = cmd.encode_utf16().chain(core::iter::once(0)).collect();
+
+        let mut si: STARTUPINFOEXW = unsafe { core::mem::zeroed() };
+        si.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+        si.lpAttributeList = attr_list;
+
+        let mut pi: PROCESS_INFORMATION = unsafe { core::mem::zeroed() };
+        let ok = unsafe {
+            create_proc(
+                null_mut(),
+                app_w.as_ptr(),
+                cmd_w.as_mut_ptr(),
+                null(),
+                null(),
+                1,
+                CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
+                null(),
+                null(),
+                (&si as *const STARTUPINFOEXW).cast(),
+                &mut pi,
+                null_mut(),
+            )
+        };
+        if ok != 0 {
+            if !pi.hProcess.is_null() {
+                unsafe {
+                    let _ = WaitForSingleObject(pi.hProcess, 10_000);
+                    CloseHandle(pi.hProcess);
+                }
+            }
+            if !pi.hThread.is_null() {
+                unsafe { CloseHandle(pi.hThread) };
+            }
+        }
+    }
+
+    unsafe {
+        DeleteProcThreadAttributeList(attr_list);
+        CloseHandle(inh_thread);
+        CloseHandle(inh_proc);
     }
 }
 
