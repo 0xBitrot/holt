@@ -139,6 +139,8 @@ jobs:
       - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: i686-pc-windows-msvc
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -152,7 +154,10 @@ jobs:
           RUSTFLAGS: "-C target-feature=+crt-static"
           CARGO_PROFILE_RELEASE_DEBUG: "0"
           CARGO_PROFILE_RELEASE_STRIP: "symbols"
-        run: cargo build --release -p holt-svc -p holt-cli -p holt-shim -p holt-torture
+        run: |
+          cargo build --release -p holt-svc -p holt-cli -p holt-shim -p holt-torture
+          cargo build --release --target i686-pc-windows-msvc -p holt-shim
+          Copy-Item target/i686-pc-windows-msvc/release/holt_shim.dll target/release/holt_shim32.dll -Force
 
       - uses: actions/upload-artifact@v7
         with:
@@ -161,6 +166,7 @@ jobs:
             target/release/holt-svc.exe
             target/release/holt.exe
             target/release/holt_shim.dll
+            target/release/holt_shim32.dll
             target/release/holt-torture.exe
 
   draft-release:
@@ -210,6 +216,7 @@ jobs:
           cp "${RUNNER_TEMP}/stage/win/holt-svc.exe" "$BUNDLE/"
           cp "${RUNNER_TEMP}/stage/win/holt.exe" "$BUNDLE/"
           cp "${RUNNER_TEMP}/stage/win/holt_shim.dll" "$BUNDLE/"
+          cp "${RUNNER_TEMP}/stage/win/holt_shim32.dll" "$BUNDLE/"
           cp "${RUNNER_TEMP}/stage/win/holt-torture.exe" "$BUNDLE/"
           cp LICENSE README.md SECURITY.md "$BUNDLE/"
 

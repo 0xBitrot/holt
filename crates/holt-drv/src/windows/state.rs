@@ -7,7 +7,9 @@ use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use holt_abi::{MountMode, NetworkMode, PolicyBlobView, ReplyStatsPayload};
 use holt_vfs_core::meta_log::{MetaOp, compact_meta_log};
-use holt_vfs_core::{BoxOverlayIndex, CanonicalNtPath, MountResolution};
+use holt_vfs_core::{
+    BoxOverlayIndex, CanonicalNtPath, MountResolution, has_allowed_descendant_view,
+};
 
 use super::ffi::{
     ExAcquireSpinLockExclusive, ExAcquireSpinLockShared, ExReleaseSpinLockExclusive,
@@ -151,12 +153,14 @@ impl BoxTable {
     }
 
     /// Evaluates `path` and queries `OverlayCoW` state in a single shared lock acquisition.
+    /// The third tuple element is `true` only when `res.mode == MountMode::Deny` and `path`
+    /// is a strict ancestor of at least one allowed mount rule.
     pub fn lookup_path_and_cow(
         &self,
         pid: u32,
         path: &CanonicalNtPath,
         base_upper: &[u16],
-    ) -> Option<(MountResolution, (bool, bool, bool))> {
+    ) -> Option<(MountResolution, (bool, bool, bool), bool)> {
         if ACTIVE_PID_COUNT.load(Ordering::Acquire) == 0 {
             return None;
         }
@@ -165,12 +169,14 @@ impl BoxTable {
             let bx = t.boxes.iter().find(|b| b.box_id == pid_entry.box_id)?;
             let view = PolicyBlobView::parse_trusted(&bx.policy_blob)?;
             let res = lookup_view(view, path);
+            let is_mount_ancestor =
+                res.mode == MountMode::Deny && has_allowed_descendant_view(view, path);
             let cow = (
                 bx.overlay.is_promoted(base_upper),
                 bx.overlay.is_base_hidden(base_upper),
                 bx.overlay.is_delete_stub(base_upper),
             );
-            Some((res, cow))
+            Some((res, cow, is_mount_ancestor))
         })
     }
 

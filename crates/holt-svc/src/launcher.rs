@@ -34,8 +34,8 @@ use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE
 use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_SUSPENDED, CreateProcessAsUserW, DeleteProcThreadAttributeList,
     EXTENDED_STARTUPINFO_PRESENT, GetProcessTimes, InitializeProcThreadAttributeList,
-    PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, PROCESS_INFORMATION, QueueUserAPC, ResumeThread,
-    STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+    IsWow64Process, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, PROCESS_INFORMATION, QueueUserAPC,
+    ResumeThread, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
 use crate::box_registry::{ActiveBox, BoxRegistry, TERMINATION_TIMEOUT};
@@ -86,9 +86,17 @@ pub(crate) fn launch_sandboxed(
     )
 }
 
+/// Installer-only shim DLL configuration passed exclusively by `holt install`.
+#[derive(Clone, Copy)]
+pub(crate) struct InstallShimConfig<'a> {
+    pub dll_x64: &'a Path,
+    pub dll_x86: Option<&'a Path>,
+    pub stub_scm: bool,
+}
+
 /// Launches `exe_path` inside a newly registered Ring 0 sandbox, optionally
-/// queueing the opt-in installer shim DLL on the suspended primary thread
-/// (used exclusively by `holt install --shim`).
+/// queueing the installer-only compatibility shim DLL on the suspended primary
+/// thread (used exclusively by `holt install`; never by `holt run`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn launch_sandboxed_with_shim(
     driver: &DriverPort,
@@ -99,7 +107,7 @@ pub(crate) fn launch_sandboxed_with_shim(
     exe_path: &str,
     args: &[String],
     cwd: Option<&str>,
-    install_shim_dll: Option<&Path>,
+    install_shim: Option<InstallShimConfig<'_>>,
 ) -> Result<ActiveBox, String> {
     let mut profile = Profile::from_toml(profile_toml).map_err(|e| e.to_string())?;
     profile
@@ -190,6 +198,18 @@ pub(crate) fn launch_sandboxed_with_shim(
         path: box_temp_dir.clone(),
         mode: ProfileMountMode::DirectRw,
     });
+    if let Some(shim) = install_shim {
+        profile.mounts.push(MountRule {
+            path: shim.dll_x64.to_string_lossy().into_owned(),
+            mode: ProfileMountMode::ReadOnly,
+        });
+        if let Some(dll32) = shim.dll_x86 {
+            profile.mounts.push(MountRule {
+                path: dll32.to_string_lossy().into_owned(),
+                mode: ProfileMountMode::ReadOnly,
+            });
+        }
+    }
     let compiled = compile_profile(&profile, &ctx).map_err(|e| e.to_string())?;
     pending.name = compiled.name.clone();
     pending.allow_gamepads = compiled.allow_gamepads;
@@ -230,11 +250,17 @@ pub(crate) fn launch_sandboxed_with_shim(
         None => Some(r"WinSta0\Default"),
     };
 
-    let env_block = crate::env_block::build_sandbox_environment(
+    let extra_env: &[(&str, &str)] = if install_shim.is_some_and(|s| s.stub_scm) {
+        &[("HOLT_SHIM_SCM", "1")]
+    } else {
+        &[]
+    };
+    let env_block = crate::env_block::build_sandbox_environment_with_extra(
         std::env::vars(),
         &username,
         &ctx.user_profile,
         &box_temp_dir,
+        extra_env,
     );
     let ac_sid_ptr = pending.appcontainer.as_ref().map(|ac| ac.sid_ptr());
     let pi = spawn_suspended(
@@ -284,8 +310,8 @@ pub(crate) fn launch_sandboxed_with_shim(
         let _ = driver.update_hid_allowlist(box_id, &allowed_hid);
     }
 
-    if let Some(shim_path) = install_shim_dll {
-        queue_install_shim_apc(pi.hProcess, pi.hThread, shim_path)?;
+    if let Some(shim) = install_shim {
+        queue_install_shim_apc(pi.hProcess, pi.hThread, shim)?;
     }
 
     // Resume suspended root process now that Ring 0 policy is active.
@@ -749,13 +775,30 @@ fn write_locked_box_file(box_dir: &str, file_name: &str, contents: &str) -> Resu
 fn queue_install_shim_apc(
     process_handle: HANDLE,
     thread_handle: HANDLE,
-    shim_dll_path: &Path,
+    shim: InstallShimConfig<'_>,
 ) -> Result<(), String> {
+    let mut is_wow64: i32 = 0;
+    // SAFETY: Queries whether the suspended installer process is 32-bit WoW64.
+    if unsafe { IsWow64Process(process_handle, &mut is_wow64) } == 0 {
+        return Err(format!("IsWow64Process failed: Win32 error {}", unsafe {
+            GetLastError()
+        }));
+    }
+    let target_is_x86 = is_wow64 != 0;
+    let shim_dll_path = if target_is_x86 {
+        shim.dll_x86.ok_or_else(|| {
+            "32-bit installer compatibility shim (holt_shim32.dll) not found alongside holt-svc.exe"
+                .to_string()
+        })?
+    } else {
+        shim.dll_x64
+    };
+
     let dll_wide = to_wide_nul(&shim_dll_path.to_string_lossy());
     let byte_len = dll_wide.len() * size_of::<u16>();
 
     // SAFETY: Allocates RW-only (non-executable) memory in the suspended installer
-    // process to hold the NUL-terminated UTF-16 path to `holt-shim.dll`.
+    // process to hold the NUL-terminated UTF-16 path to `holt_shim*.dll`.
     let remote = unsafe {
         VirtualAllocEx(
             process_handle,
@@ -769,6 +812,9 @@ fn queue_install_shim_apc(
         return Err(format!("VirtualAllocEx failed: Win32 error {}", unsafe {
             GetLastError()
         }));
+    }
+    if target_is_x86 && (remote as usize) > u32::MAX as usize {
+        return Err("VirtualAllocEx returned an address above 4 GiB for a WoW64 process".into());
     }
 
     let mut written = 0usize;
@@ -787,6 +833,33 @@ fn queue_install_shim_apc(
             "WriteProcessMemory failed: Win32 error {}",
             unsafe { GetLastError() }
         ));
+    }
+
+    if target_is_x86 {
+        let load_lib32 = resolve_wow64_load_library_w()?;
+        let ntdll_w = to_wide_nul("ntdll.dll");
+        // SAFETY: `ntdll.dll` is always loaded in `holt-svc.exe`.
+        let ntdll = unsafe { GetModuleHandleW(ntdll_w.as_ptr()) };
+        if ntdll.is_null() {
+            return Err("GetModuleHandleW(ntdll.dll) failed".to_string());
+        }
+        let Some(p_queue) =
+            (unsafe { GetProcAddress(ntdll, c"RtlQueueApcWow64Thread".as_ptr().cast::<u8>()) })
+        else {
+            return Err("GetProcAddress(RtlQueueApcWow64Thread) failed".to_string());
+        };
+        type RtlQueueApcWow64ThreadFn =
+            unsafe extern "system" fn(HANDLE, usize, usize, usize, usize) -> i32;
+        let queue_fn: RtlQueueApcWow64ThreadFn = unsafe { core::mem::transmute(p_queue) };
+        // SAFETY: Queues 32-bit `LoadLibraryW(remote)` on the suspended WoW64 primary thread.
+        let st = unsafe { queue_fn(thread_handle, load_lib32 as usize, remote as usize, 0, 0) };
+        if st < 0 {
+            return Err(format!(
+                "RtlQueueApcWow64Thread failed: NTSTATUS 0x{:08X}",
+                st as u32
+            ));
+        }
+        return Ok(());
     }
 
     let k32 = to_wide_nul("kernel32.dll");
@@ -811,6 +884,214 @@ fn queue_install_shim_apc(
         }));
     }
     Ok(())
+}
+
+/// Resolves the boot-session 32-bit address of `SysWOW64\kernel32.dll!LoadLibraryW`
+/// by mapping `\KnownDlls32\kernel32.dll` read-only and reading its PE32 export table.
+fn resolve_wow64_load_library_w() -> Result<u32, String> {
+    #[repr(C)]
+    struct UnicodeString {
+        length: u16,
+        maximum_length: u16,
+        buffer: *const u16,
+    }
+    #[repr(C)]
+    struct ObjectAttributes {
+        length: u32,
+        root_directory: HANDLE,
+        object_name: *const UnicodeString,
+        attributes: u32,
+        security_descriptor: *const c_void,
+        security_quality_of_service: *const c_void,
+    }
+    type NtOpenSectionFn =
+        unsafe extern "system" fn(*mut HANDLE, u32, *const ObjectAttributes) -> i32;
+    type NtMapViewOfSectionFn = unsafe extern "system" fn(
+        HANDLE,
+        HANDLE,
+        *mut *mut c_void,
+        usize,
+        usize,
+        *const i64,
+        *mut usize,
+        u32,
+        u32,
+        u32,
+    ) -> i32;
+    type NtUnmapViewOfSectionFn = unsafe extern "system" fn(HANDLE, *mut c_void) -> i32;
+
+    let ntdll_w = to_wide_nul("ntdll.dll");
+    let ntdll = unsafe { GetModuleHandleW(ntdll_w.as_ptr()) };
+    if ntdll.is_null() {
+        return Err("GetModuleHandleW(ntdll.dll) failed".to_string());
+    }
+    let open_sec: NtOpenSectionFn = unsafe {
+        core::mem::transmute(
+            GetProcAddress(ntdll, c"NtOpenSection".as_ptr().cast::<u8>())
+                .ok_or_else(|| "GetProcAddress(NtOpenSection) failed".to_string())?,
+        )
+    };
+    let map_view: NtMapViewOfSectionFn = unsafe {
+        core::mem::transmute(
+            GetProcAddress(ntdll, c"NtMapViewOfSection".as_ptr().cast::<u8>())
+                .ok_or_else(|| "GetProcAddress(NtMapViewOfSection) failed".to_string())?,
+        )
+    };
+    let unmap_view: NtUnmapViewOfSectionFn = unsafe {
+        core::mem::transmute(
+            GetProcAddress(ntdll, c"NtUnmapViewOfSection".as_ptr().cast::<u8>())
+                .ok_or_else(|| "GetProcAddress(NtUnmapViewOfSection) failed".to_string())?,
+        )
+    };
+
+    let name_w = to_wide_nul(r"\KnownDlls32\kernel32.dll");
+    let byte_len = ((name_w.len() - 1) * 2) as u16;
+    let us = UnicodeString {
+        length: byte_len,
+        maximum_length: byte_len + 2,
+        buffer: name_w.as_ptr(),
+    };
+    let oa = ObjectAttributes {
+        length: size_of::<ObjectAttributes>() as u32,
+        root_directory: null_mut(),
+        object_name: &us,
+        attributes: 0x40, // OBJ_CASE_INSENSITIVE
+        security_descriptor: null(),
+        security_quality_of_service: null(),
+    };
+    let mut sec: HANDLE = null_mut();
+    let st = unsafe {
+        open_sec(&mut sec, 0x0004 /* SECTION_MAP_READ */, &oa)
+    };
+    if st < 0 || sec.is_null() {
+        return Err(format!(
+            "NtOpenSection(\\KnownDlls32\\kernel32.dll) failed: NTSTATUS 0x{:08X}",
+            st as u32
+        ));
+    }
+    let _sec_guard = HandleGuard(sec);
+
+    let mut base: *mut c_void = null_mut();
+    let mut view_sz: usize = 0;
+    let cur_proc = (-1isize) as HANDLE;
+    let st = unsafe {
+        map_view(
+            sec,
+            cur_proc,
+            &mut base,
+            0,
+            0,
+            null(),
+            &mut view_sz,
+            2, // ViewUnmap
+            0,
+            0x02, // PAGE_READONLY
+        )
+    };
+    if st < 0 || base.is_null() {
+        return Err(format!(
+            "NtMapViewOfSection(\\KnownDlls32\\kernel32.dll) failed: NTSTATUS 0x{:08X}",
+            st as u32
+        ));
+    }
+    let rva = unsafe { find_pe32_export_rva(base.cast::<u8>(), view_sz, b"LoadLibraryW") };
+    let base_u32 = u32::try_from(base as usize).ok();
+    unsafe {
+        let _ = unmap_view(cur_proc, base);
+    }
+    let base32 =
+        base_u32.ok_or_else(|| "KnownDlls32\\kernel32.dll mapped above 4 GiB".to_string())?;
+    let rva = rva
+        .ok_or_else(|| "LoadLibraryW export not found in KnownDlls32\\kernel32.dll".to_string())?;
+    base32
+        .checked_add(rva)
+        .ok_or_else(|| "overflow computing WoW64 LoadLibraryW address".to_string())
+}
+
+unsafe fn find_pe32_export_rva(img: *const u8, img_len: usize, name: &[u8]) -> Option<u32> {
+    if img_len < 0x100 {
+        return None;
+    }
+    let slice = unsafe { core::slice::from_raw_parts(img, img_len) };
+    if u16::from_le_bytes([slice[0], slice[1]]) != 0x5A4D {
+        return None;
+    }
+    let lfanew = i32::from_le_bytes([slice[0x3C], slice[0x3D], slice[0x3E], slice[0x3F]]) as usize;
+    if lfanew + 0x78 + 8 > slice.len() {
+        return None;
+    }
+    if u32::from_le_bytes([
+        slice[lfanew],
+        slice[lfanew + 1],
+        slice[lfanew + 2],
+        slice[lfanew + 3],
+    ]) != 0x0000_4550
+    {
+        return None;
+    }
+    let opt = lfanew + 24;
+    if u16::from_le_bytes([slice[opt], slice[opt + 1]]) != 0x010B {
+        return None;
+    }
+    let exp_rva = u32::from_le_bytes([
+        slice[opt + 96],
+        slice[opt + 97],
+        slice[opt + 98],
+        slice[opt + 99],
+    ]) as usize;
+    if exp_rva == 0 || exp_rva + 40 > slice.len() {
+        return None;
+    }
+    let num_names = u32::from_le_bytes([
+        slice[exp_rva + 24],
+        slice[exp_rva + 25],
+        slice[exp_rva + 26],
+        slice[exp_rva + 27],
+    ]) as usize;
+    let fn_rva = u32::from_le_bytes([
+        slice[exp_rva + 28],
+        slice[exp_rva + 29],
+        slice[exp_rva + 30],
+        slice[exp_rva + 31],
+    ]) as usize;
+    let nm_rva = u32::from_le_bytes([
+        slice[exp_rva + 32],
+        slice[exp_rva + 33],
+        slice[exp_rva + 34],
+        slice[exp_rva + 35],
+    ]) as usize;
+    let ord_rva = u32::from_le_bytes([
+        slice[exp_rva + 36],
+        slice[exp_rva + 37],
+        slice[exp_rva + 38],
+        slice[exp_rva + 39],
+    ]) as usize;
+    for i in 0..num_names {
+        let no = nm_rva.checked_add(i * 4)?;
+        if no + 4 > slice.len() {
+            return None;
+        }
+        let s_rva =
+            u32::from_le_bytes([slice[no], slice[no + 1], slice[no + 2], slice[no + 3]]) as usize;
+        if s_rva + name.len() >= slice.len() {
+            continue;
+        }
+        if &slice[s_rva..s_rva + name.len()] == name && slice[s_rva + name.len()] == 0 {
+            let oo = ord_rva.checked_add(i * 2)?;
+            let ord = u16::from_le_bytes([slice[oo], slice[oo + 1]]) as usize;
+            let fo = fn_rva.checked_add(ord * 4)?;
+            if fo + 4 > slice.len() {
+                return None;
+            }
+            return Some(u32::from_le_bytes([
+                slice[fo],
+                slice[fo + 1],
+                slice[fo + 2],
+                slice[fo + 3],
+            ]));
+        }
+    }
+    None
 }
 
 fn generate_box_id(caller_pid: u32) -> [u8; 16] {

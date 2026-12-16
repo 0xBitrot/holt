@@ -100,6 +100,74 @@ impl RadixTrie {
         let node = view.node(curr_idx).expect("valid trie node");
         node.edge_count > 0
     }
+
+    /// Returns `true` if any strict descendant of `dir` has a non-`Deny` mount
+    /// rule (`ReadOnly`, `OverlayCoW`, or `DirectRw`).
+    pub fn has_allowed_descendant(&self, dir: &CanonicalNtPath) -> bool {
+        has_allowed_descendant_view(self.view(), dir)
+    }
+}
+
+/// Zero-allocation check on a validated [`PolicyBlobView`] returning `true` iff
+/// `dir` is a strict ancestor of at least one non-`Deny` mount rule (`ReadOnly`,
+/// `OverlayCoW`, or `DirectRw`). Used by `holt.sys` to allow attribute-only
+/// volume/ancestor queries (`GetFileAttributesW("C:\\")`, `GetDiskFreeSpaceExW`)
+/// without permitting directory listing or exposing unmounted drives/subtrees.
+pub fn has_allowed_descendant_view(view: PolicyBlobView<'_>, dir: &CanonicalNtPath) -> bool {
+    let mut curr_idx = 0u32;
+    for seg in dir.all_segments() {
+        let Ok(curr) = view.node(curr_idx) else {
+            return false;
+        };
+        let Ok(Some(next_idx)) = view.find_child(curr, seg) else {
+            return false;
+        };
+        curr_idx = next_idx;
+    }
+
+    let Ok(start_node) = view.node(curr_idx) else {
+        return false;
+    };
+    if start_node.edge_count == 0 {
+        return false;
+    }
+
+    // Iterative DFS over strict descendants with a fixed stack (zero heap alloc).
+    let mut stack = [0u32; 128];
+    let mut sp = 0usize;
+    for offset in 0..start_node.edge_count {
+        let Ok(edge) = view.edge(start_node.first_edge + offset) else {
+            return false;
+        };
+        if sp < stack.len() {
+            stack[sp] = edge.target_node;
+            sp += 1;
+        }
+    }
+
+    while sp > 0 {
+        sp -= 1;
+        let idx = stack[sp];
+        let Ok(node) = view.node(idx) else {
+            continue;
+        };
+        if matches!(
+            node.mount_mode(),
+            Some(MountMode::ReadOnly | MountMode::OverlayCoW | MountMode::DirectRw)
+        ) {
+            return true;
+        }
+        for offset in 0..node.edge_count {
+            let Ok(edge) = view.edge(node.first_edge + offset) else {
+                break;
+            };
+            if sp < stack.len() {
+                stack[sp] = edge.target_node;
+                sp += 1;
+            }
+        }
+    }
+    false
 }
 
 #[derive(Default)]
@@ -293,6 +361,36 @@ mod tests {
         );
         assert!(trie.has_descendant_rules(
             &CanonicalNtPath::parse_str(r"\Device\HarddiskVolume3\Users\Alice").unwrap()
+        ));
+        // Ancestors of allowed mounts vs denied-only / unmounted paths.
+        assert!(trie.has_allowed_descendant(
+            &CanonicalNtPath::parse_str(r"\Device\HarddiskVolume3").unwrap()
+        ));
+        assert!(trie.has_allowed_descendant(
+            &CanonicalNtPath::parse_str(r"\Device\HarddiskVolume3\Users\Alice").unwrap()
+        ));
+        assert!(!trie.has_allowed_descendant(
+            &CanonicalNtPath::parse_str(r"\Device\HarddiskVolume3\Users\Alice\.ssh").unwrap()
+        ));
+        assert!(!trie.has_allowed_descendant(
+            &CanonicalNtPath::parse_str(r"\Device\HarddiskVolume5").unwrap()
+        ));
+
+        // A Deny rule with no allowed descendants must not be treated as a mount ancestor.
+        let mut deny_only = RadixTrieBuilder::new(MountMode::Deny);
+        deny_only
+            .insert(
+                &CanonicalNtPath::parse_str(r"\Device\HarddiskVolume3\Users\Bob").unwrap(),
+                MountMode::Deny,
+                POLICY_NODE_FLAG_MOUNT_ROOT,
+            )
+            .unwrap();
+        let deny_trie = deny_only.build().unwrap();
+        assert!(!deny_trie.has_allowed_descendant(
+            &CanonicalNtPath::parse_str(r"\Device\HarddiskVolume3\Users\Bob").unwrap()
+        ));
+        assert!(!deny_trie.has_allowed_descendant(
+            &CanonicalNtPath::parse_str(r"\Device\HarddiskVolume3").unwrap()
         ));
     }
 }

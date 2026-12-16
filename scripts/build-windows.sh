@@ -49,7 +49,13 @@ for tool in cargo lld-link; do
   }
 done
 
-for libdir in "$XWIN_ROOT/crt/lib/x86_64" "$XWIN_ROOT/sdk/lib/um/x86_64" "$XWIN_ROOT/sdk/lib/ucrt/x86_64"; do
+for libdir in \
+  "$XWIN_ROOT/crt/lib/x86_64" \
+  "$XWIN_ROOT/sdk/lib/um/x86_64" \
+  "$XWIN_ROOT/sdk/lib/ucrt/x86_64" \
+  "$XWIN_ROOT/crt/lib/x86" \
+  "$XWIN_ROOT/sdk/lib/um/x86" \
+  "$XWIN_ROOT/sdk/lib/ucrt/x86"; do
   [[ -d "$libdir" ]] || {
     echo "error: xwin library directory not found: $libdir" >&2
     exit 1
@@ -59,7 +65,7 @@ done
 mkdir -p "$OUT_DIR"
 
 PACKAGES=(-p holt-svc -p holt-cli -p holt-shim -p holt-torture)
-ARTIFACTS=(holt-svc.exe holt.exe holt-torture.exe holt_shim.dll)
+ARTIFACTS=(holt-svc.exe holt.exe holt-torture.exe holt_shim.dll holt_shim32.dll)
 
 echo "==> Building Windows x86_64 release binaries"
 (
@@ -71,10 +77,21 @@ echo "==> Building Windows x86_64 release binaries"
   cargo build --release --target x86_64-pc-windows-msvc "${PACKAGES[@]}"
 )
 
+echo "==> Building Windows x86 (WoW64) installer shim (holt_shim32.dll)"
+(
+  cd "$REPO_ROOT"
+  export CARGO_PROFILE_RELEASE_DEBUG=0
+  export CARGO_PROFILE_RELEASE_STRIP=symbols
+  export CARGO_TARGET_I686_PC_WINDOWS_MSVC_LINKER=lld-link
+  export RUSTFLAGS="-C target-feature=+crt-static -Lnative=$XWIN_ROOT/crt/lib/x86 -Lnative=$XWIN_ROOT/sdk/lib/um/x86 -Lnative=$XWIN_ROOT/sdk/lib/ucrt/x86"
+  cargo build --release --target i686-pc-windows-msvc -p holt-shim
+)
+
 REL_DIR="$CARGO_TARGET_DIR/x86_64-pc-windows-msvc/release"
-for bin in "${ARTIFACTS[@]}"; do
+for bin in holt-svc.exe holt.exe holt-torture.exe holt_shim.dll; do
   cp -f "$REL_DIR/$bin" "$OUT_DIR/$bin"
 done
+cp -f "$CARGO_TARGET_DIR/i686-pc-windows-msvc/release/holt_shim.dll" "$OUT_DIR/holt_shim32.dll"
 
 (
   cd "$OUT_DIR"

@@ -56,7 +56,7 @@ pub use reg_merge::{
 pub use sparse_cow::{
     BlockSource, ReadSegment, SPARSE_BLOCK_BYTES, SPARSE_COW_THRESHOLD, SparseBitmap,
 };
-pub use trie::{MountResolution, RadixTrie, RadixTrieBuilder};
+pub use trie::{MountResolution, RadixTrie, RadixTrieBuilder, has_allowed_descendant_view};
 pub use upcase::{
     cmp_ignore_case, eq_ignore_case, fold_str, fold_utf16, nt_upcase_unit, try_fold_utf16,
 };

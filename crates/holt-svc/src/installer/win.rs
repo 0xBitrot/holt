@@ -19,7 +19,7 @@ use super::{
 };
 use crate::box_registry::{BoxRegistry, wait_registered};
 use crate::driver::DriverPort;
-use crate::launcher::launch_sandboxed_with_shim;
+use crate::launcher::{InstallShimConfig, launch_sandboxed_with_shim};
 use crate::security::{apply_protected_sddl, create_dir_with_sddl};
 
 pub struct InstallOutcome {
@@ -156,12 +156,23 @@ fn run_sandboxed_installer(
         ];
         a.extend_from_slice(args);
         (r"C:\Windows\System32\msiexec.exe".to_string(), a)
+    } else if kind == InstallerKind::InnoSetupExe {
+        let mut a = Vec::with_capacity(args.len() + 1);
+        if !args
+            .iter()
+            .any(|arg| arg.to_ascii_lowercase().starts_with("/dir="))
+        {
+            a.push(format!("/DIR={}", paths.install_dir));
+        }
+        a.extend_from_slice(args);
+        (source_path.into_owned(), a)
     } else {
         (source_path.into_owned(), args.to_vec())
     };
 
-    let shim_path = if use_shim {
-        Some(locate_trusted_shim_dll()?)
+    let want_shim = use_shim || kind != InstallerKind::Msi;
+    let shim_dlls = if want_shim {
+        Some(locate_trusted_shim_dlls()?)
     } else {
         None
     };
@@ -184,7 +195,7 @@ fn run_sandboxed_installer(
     };
 
     let install_profile = format!(
-        "name = \"install-{}\"\ntier = \"native\"\nnetwork = \"offline\"\nread_only_app_dir = true\napp_dir = \"{}\"\nsave_paths = [\"{}\"]\n\n[hid]\nallow_gamepads = false\n\n[mitigations]\nallow_low_label_image_loads = true\n",
+        "name = \"install-{}\"\ntier = \"native\"\nnetwork = \"offline\"\nread_only_app_dir = true\napp_dir = \"{}\"\nsave_paths = [\"{}\"]\n\n[[mounts]]\npath = \"C:\\\\Program Files\"\nmode = \"overlay-cow\"\n\n[[mounts]]\npath = \"C:\\\\Program Files (x86)\"\nmode = \"overlay-cow\"\n\n[[mounts]]\npath = \"C:\\\\Users\\\\Public\\\\Desktop\"\nmode = \"overlay-cow\"\n\n[[mounts]]\npath = \"C:\\\\Users\\\\Public\\\\Documents\"\nmode = \"overlay-cow\"\n\n[hid]\nallow_gamepads = false\n\n[mitigations]\nallow_low_label_image_loads = true\n",
         escape_toml(paths.app_name),
         escape_toml(&mount_source),
         escape_toml(paths.install_dir),
@@ -196,6 +207,11 @@ fn run_sandboxed_installer(
         Path::new(paths.install_dir),
         |dir| create_dir_with_sddl(&dir.to_string_lossy(), paths.low_rw_sddl),
         |_| {
+            let shim_cfg = shim_dlls.as_ref().map(|(x64, x86)| InstallShimConfig {
+                dll_x64: x64.as_path(),
+                dll_x86: x86.as_deref(),
+                stub_scm: use_shim,
+            });
             let active = launch_sandboxed_with_shim(
                 driver,
                 boxes,
@@ -205,7 +221,7 @@ fn run_sandboxed_installer(
                 &exe_path,
                 &launch_args,
                 Some(paths.install_dir),
-                shim_path.as_deref(),
+                shim_cfg,
             )?;
             let id_hex = crate::rpc::format_box_id(&active.box_id);
             *box_id_hex.borrow_mut() = id_hex.clone();
@@ -412,24 +428,25 @@ fn run_inno_unpack(tool: &Path, exe: &Path, staging: &Path) -> Result<u64, Strin
     run_unpack_cmd(tool, &args, "innoextract", staging)
 }
 
-fn locate_trusted_shim_dll() -> Result<PathBuf, String> {
+fn locate_trusted_shim_dlls() -> Result<(PathBuf, Option<PathBuf>), String> {
     let exe = std::env::current_exe()
         .map_err(|e| format!("failed resolving holt-svc binary path: {e}"))?;
     let dir = exe
         .parent()
         .ok_or_else(|| "holt-svc path has no parent directory".to_string())?;
-    let candidate = dir.join("holt_shim.dll");
-    if candidate.is_file() {
-        return Ok(candidate);
-    }
-    let alt = dir.join("holt-shim.dll");
-    if alt.is_file() {
-        return Ok(alt);
-    }
-    Err(format!(
-        "holt-shim DLL not found alongside holt-svc.exe in {}",
-        dir.display()
-    ))
+    let x64 = [dir.join("holt_shim.dll"), dir.join("holt-shim.dll")]
+        .into_iter()
+        .find(|p| p.is_file())
+        .ok_or_else(|| {
+            format!(
+                "holt-shim DLL not found alongside holt-svc.exe in {}",
+                dir.display()
+            )
+        })?;
+    let x86 = [dir.join("holt_shim32.dll"), dir.join("holt-shim32.dll")]
+        .into_iter()
+        .find(|p| p.is_file());
+    Ok((x64, x86))
 }
 
 /// Replaces the DACL and mandatory integrity label on `root` and every

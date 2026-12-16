@@ -50,6 +50,10 @@ const SL_OPEN_TARGET_DIRECTORY: u8 = 0x04;
 const DELETE_ACCESS: u32 = 0x0001_0000;
 const FILE_READ_DATA_ACCESS: u32 = 0x0000_0001;
 const NON_DELETE_WRITE_MASK: u32 = WRITE_ACCESS_MASK & !DELETE_ACCESS;
+/// `SYNCHRONIZE | FILE_READ_ATTRIBUTES | FILE_TRAVERSE`: strictly attribute-only
+/// open mask allowed on ancestors of mounted paths (e.g., `C:\` for `GetFileAttributesW`
+/// and `GetDiskFreeSpaceExW`) without permitting `FILE_LIST_DIRECTORY` or reads/writes.
+const ANCESTOR_STAT_ACCESS_MASK: u32 = 0x0010_00A0;
 
 #[inline]
 pub(super) fn complete_with(cb: &mut FltCallbackData, status: NtStatus) -> i32 {
@@ -165,13 +169,20 @@ pub unsafe extern "system" fn on_pre_create(
     }
 
     // Filesystem mount policy + CoW lookup in a single shared spinlock pass.
-    let Some((res, cow_state)) = BOX_TABLE.lookup_path_and_cow(pid, &canonical, &canonical_upper)
+    let Some((res, cow_state, is_mount_ancestor)) =
+        BOX_TABLE.lookup_path_and_cow(pid, &canonical, &canonical_upper)
     else {
         return deny_with(cb, pid, STATUS_ACCESS_DENIED);
     };
 
     match res.mode {
-        MountMode::Deny => deny_with(cb, pid, STATUS_OBJECT_NAME_NOT_FOUND),
+        MountMode::Deny => {
+            if is_mount_ancestor && is_attribute_only_open(cb) {
+                FLT_PREOP_SUCCESS_NO_CALLBACK
+            } else {
+                deny_with(cb, pid, STATUS_OBJECT_NAME_NOT_FOUND)
+            }
+        }
         MountMode::ReadOnly => {
             if is_write_intent(cb) {
                 deny_with(cb, pid, STATUS_ACCESS_DENIED)
@@ -691,6 +702,13 @@ pub(super) fn clamp_open_if_to_open(cb: &mut FltCallbackData) {
             FltSetCallbackDataDirty(cb as *mut FltCallbackData);
         }
     }
+}
+
+pub(super) fn is_attribute_only_open(cb: &FltCallbackData) -> bool {
+    let (disposition, create_options, desired_access) = create_intent_fields(cb);
+    disposition == FILE_OPEN
+        && (create_options & FILE_DELETE_ON_CLOSE) == 0
+        && (desired_access & !ANCESTOR_STAT_ACCESS_MASK) == 0
 }
 
 pub(super) fn is_write_intent(cb: &FltCallbackData) -> bool {

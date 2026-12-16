@@ -49,6 +49,18 @@ pub fn build_sandbox_environment(
     user_profile: &str,
     box_temp_dir: &str,
 ) -> Vec<u16> {
+    build_sandbox_environment_with_extra(host_vars, username, user_profile, box_temp_dir, &[])
+}
+
+/// Same as [`build_sandbox_environment`], plus optional extra key-value pairs
+/// (such as `HOLT_SHIM_SCM=1` during `holt install --shim`).
+pub fn build_sandbox_environment_with_extra(
+    host_vars: impl IntoIterator<Item = (String, String)>,
+    username: &str,
+    user_profile: &str,
+    box_temp_dir: &str,
+    extra: &[(&str, &str)],
+) -> Vec<u16> {
     // Keyed by upper-cased name: Windows treats names case-insensitively and
     // expects the block sorted that way.
     let mut entries: BTreeMap<String, (String, String)> = BTreeMap::new();
@@ -79,6 +91,12 @@ pub fn build_sandbox_environment(
     }
     for (name, value) in overrides {
         entries.insert(name.to_string(), (name.to_string(), value));
+    }
+    for &(name, value) in extra {
+        entries.insert(
+            name.to_ascii_uppercase(),
+            (name.to_string(), value.to_string()),
+        );
     }
 
     let mut block = Vec::with_capacity(2048);
